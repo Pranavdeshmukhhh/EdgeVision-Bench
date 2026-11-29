@@ -1,0 +1,237 @@
+"""Unified YOLOv8 letterbox preprocessing and per-class NMS postprocessing."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import cv2
+import numpy as np
+
+LETTERBOX_PAD_VALUE: tuple[int, int, int] = (114, 114, 114)
+MAX_NMS_CANDIDATES: int = 30_000
+
+COCO_CLASSES: tuple[str, ...] = (
+    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck",
+    "boat", "traffic light", "fire hydrant", "stop sign", "parking meter", "bench",
+    "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra",
+    "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee",
+    "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove",
+    "skateboard", "surfboard", "tennis racket", "bottle", "wine glass", "cup",
+    "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange",
+    "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch",
+    "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse",
+    "remote", "keyboard", "cell phone", "microwave", "oven", "toaster", "sink",
+    "refrigerator", "book", "clock", "vase", "scissors", "teddy bear",
+    "hair drier", "toothbrush",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class LetterboxMeta:
+    """Geometry metadata required to invert letterbox coordinates to original image space."""
+
+    orig_shape: tuple[int, int]
+    input_shape: tuple[int, int]
+    scale: float
+    pad: tuple[int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class Detection:
+    """Single object detection mapped to original image pixel coordinates."""
+
+    bbox: tuple[float, float, float, float]
+    confidence: float
+    class_id: int
+    class_name: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bbox": [round(v, 4) for v in self.bbox],
+            "confidence": round(self.confidence, 6),
+            "class_id": self.class_id,
+            "class_name": self.class_name,
+        }
+
+
+def _normalize_imgsz(imgsz: int | tuple[int, int]) -> tuple[int, int]:
+    if isinstance(imgsz, int):
+        if imgsz <= 0:
+            raise ValueError(f"imgsz must be positive, got {imgsz}")
+        return (imgsz, imgsz)
+    if isinstance(imgsz, tuple) and len(imgsz) == 2:
+        h, w = int(imgsz[0]), int(imgsz[1])
+        if h <= 0 or w <= 0:
+            raise ValueError(f"imgsz dimensions must be positive, got {imgsz}")
+        return (h, w)
+    raise ValueError(f"imgsz must be int or (height, width) tuple, got {imgsz!r}")
+
+
+def preprocess(
+    image_bgr: np.ndarray,
+    imgsz: int | tuple[int, int] = 640,
+) -> tuple[np.ndarray, LetterboxMeta]:
+    """Letterbox BGR uint8 image to NCHW float32 RGB tensor in [0.0, 1.0]."""
+    if not isinstance(image_bgr, np.ndarray) or image_bgr.ndim != 3 or image_bgr.shape[2] != 3:
+        raise ValueError("image_bgr must be a 3-channel HWC numpy.ndarray")
+    if image_bgr.dtype != np.uint8:
+        raise ValueError(f"image_bgr must have dtype uint8, got {image_bgr.dtype}")
+    orig_h, orig_w = image_bgr.shape[:2]
+    if orig_h <= 0 or orig_w <= 0:
+        raise ValueError(f"image_bgr must be non-empty, got shape {image_bgr.shape}")
+
+    target_h, target_w = _normalize_imgsz(imgsz)
+    scale = min(target_h / orig_h, target_w / orig_w)
+    new_w = int(round(orig_w * scale))
+    new_h = int(round(orig_h * scale))
+
+    if (orig_w, orig_h) != (new_w, new_h):
+        resized = cv2.resize(image_bgr, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+    else:
+        resized = image_bgr
+
+    dw = (target_w - new_w) / 2.0
+    dh = (target_h - new_h) / 2.0
+    # +/- 0.1 avoids banker's rounding off-by-one when total padding is odd
+    top = int(round(dh - 0.1))
+    bottom = int(round(dh + 0.1))
+    left = int(round(dw - 0.1))
+    right = int(round(dw + 0.1))
+
+    padded = cv2.copyMakeBorder(
+        resized, top, bottom, left, right, cv2.BORDER_CONSTANT, value=LETTERBOX_PAD_VALUE
+    )
+    rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
+    chw = np.transpose(rgb, (2, 0, 1)).astype(np.float32) * (1.0 / 255.0)
+    tensor = np.ascontiguousarray(chw[np.newaxis, ...], dtype=np.float32)
+
+    meta = LetterboxMeta(
+        orig_shape=(orig_h, orig_w),
+        input_shape=(target_h, target_w),
+        scale=scale,
+        pad=(left, top),
+    )
+    return tensor, meta
+
+
+def _extract_prediction_matrix(raw_output: Any) -> np.ndarray:
+    pred = raw_output[0] if isinstance(raw_output, (tuple, list)) else raw_output
+    if hasattr(pred, "detach"):
+        pred = pred.detach().cpu().numpy()
+    arr = np.asarray(pred, dtype=np.float32)
+    if arr.ndim == 3:
+        if arr.shape[0] != 1:
+            raise ValueError(f"Expected single-image batch size 1, got shape {arr.shape}")
+        arr = arr[0]
+    if arr.ndim != 2 or arr.shape[0] < 5:
+        raise ValueError(
+            f"Expected YOLOv8 prediction shape (1, 4+nc, anchors) or (4+nc, anchors), got {arr.shape}"
+        )
+    return arr
+
+
+def postprocess_per_class_nms(
+    raw_output: Any,
+    meta: LetterboxMeta | None = None,
+    conf_thres: float = 0.25,
+    iou_thres: float = 0.45,
+    max_det: int = 300,
+    class_names: Sequence[str] = COCO_CLASSES,
+    multi_label: bool = True,
+) -> list[Detection]:
+    """Decode raw YOLOv8 output and apply per-class NMS so distinct classes never suppress each other."""
+    if not (0.0 <= conf_thres <= 1.0):
+        raise ValueError(f"conf_thres must be in [0.0, 1.0], got {conf_thres}")
+    if not (0.0 <= iou_thres <= 1.0):
+        raise ValueError(f"iou_thres must be in [0.0, 1.0], got {iou_thres}")
+    if max_det < 1:
+        raise ValueError(f"max_det must be >= 1, got {max_det}")
+
+    pred = _extract_prediction_matrix(raw_output)
+    num_anchors = pred.shape[1]
+    if num_anchors == 0:
+        return []
+
+    boxes_cxcywh = pred[:4, :]
+    class_scores = pred[4:, :]
+    num_classes = class_scores.shape[0]
+
+    if multi_label and num_classes > 1:
+        cls_ids, anchor_ids = np.nonzero(class_scores > conf_thres)
+        if anchor_ids.size == 0:
+            return []
+        scores = class_scores[cls_ids, anchor_ids]
+        cx, cy, w, h = boxes_cxcywh[:, anchor_ids]
+    else:
+        cls_ids = np.argmax(class_scores, axis=0)
+        scores = class_scores[cls_ids, np.arange(num_anchors)]
+        keep_mask = scores > conf_thres
+        if not np.any(keep_mask):
+            return []
+        cls_ids = cls_ids[keep_mask]
+        scores = scores[keep_mask]
+        cx, cy, w, h = boxes_cxcywh[:, keep_mask]
+
+    valid_wh = (w > 0.0) & (h > 0.0)
+    if not np.any(valid_wh):
+        return []
+    cx, cy, w, h = cx[valid_wh], cy[valid_wh], w[valid_wh], h[valid_wh]
+    scores = scores[valid_wh]
+    cls_ids = cls_ids[valid_wh]
+
+    if scores.size > MAX_NMS_CANDIDATES:
+        top_idx = np.argsort(scores)[::-1][:MAX_NMS_CANDIDATES]
+        cx, cy, w, h = cx[top_idx], cy[top_idx], w[top_idx], h[top_idx]
+        scores = scores[top_idx]
+        cls_ids = cls_ids[top_idx]
+
+    x_tl = cx - 0.5 * w
+    y_tl = cy - 0.5 * h
+    boxes_xywh = np.column_stack((x_tl, y_tl, w, h))
+
+    nms_indices = cv2.dnn.NMSBoxesBatched(
+        boxes_xywh.tolist(),
+        scores.tolist(),
+        cls_ids.tolist(),
+        float(conf_thres),
+        float(iou_thres),
+    )
+    kept = np.asarray(nms_indices, dtype=np.int64).reshape(-1)
+    if kept.size == 0:
+        return []
+
+    kept = kept[np.argsort(scores[kept])[::-1]][:max_det]
+
+    x1 = x_tl[kept].copy()
+    y1 = y_tl[kept].copy()
+    x2 = x1 + w[kept]
+    y2 = y1 + h[kept]
+
+    if meta is not None:
+        pad_left, pad_top = meta.pad
+        inv_scale = 1.0 / meta.scale
+        orig_h, orig_w = meta.orig_shape
+        x1 = np.clip((x1 - pad_left) * inv_scale, 0.0, float(orig_w))
+        x2 = np.clip((x2 - pad_left) * inv_scale, 0.0, float(orig_w))
+        y1 = np.clip((y1 - pad_top) * inv_scale, 0.0, float(orig_h))
+        y2 = np.clip((y2 - pad_top) * inv_scale, 0.0, float(orig_h))
+
+    detections: list[Detection] = []
+    num_names = len(class_names)
+    for idx_pos, k in enumerate(kept):
+        bx1, by1, bx2, by2 = float(x1[idx_pos]), float(y1[idx_pos]), float(x2[idx_pos]), float(y2[idx_pos])
+        if bx2 <= bx1 or by2 <= by1:
+            continue
+        cid = int(cls_ids[k])
+        cname = class_names[cid] if 0 <= cid < num_names else f"class_{cid}"
+        detections.append(
+            Detection(
+                bbox=(bx1, by1, bx2, by2),
+                confidence=float(scores[k]),
+                class_id=cid,
+                class_name=cname,
+            )
+        )
+    return detections
