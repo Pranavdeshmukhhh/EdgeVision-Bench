@@ -194,6 +194,7 @@ def quantize_fp32_to_int8_static(
     imgsz: int = 640,
     calib_method: CalibrationMethod = CalibrationMethod.MinMax,
     min_images: int = MIN_CALIB_IMAGES,
+    per_channel: bool = True,
 ) -> Path:
     """Preprocess FP32 ONNX graph and run Static INT8 QDQ quantization with real calibration images."""
     int8_output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -244,7 +245,7 @@ def quantize_fp32_to_int8_static(
             ],
             activation_type=QuantType.QUInt8,
             weight_type=QuantType.QInt8,
-            per_channel=False,
+            per_channel=per_channel,
             calibrate_method=calib_method,
             nodes_to_exclude=excluded_nodes,
             extra_options={"ActivationSymmetric": False, "WeightSymmetric": True},
@@ -301,6 +302,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="minmax",
         help="Static calibration range estimator.",
     )
+    parser.add_argument(
+        "--per-channel",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable per-channel INT8 weight quantization on Conv layers (default: True).",
+    )
     return parser
 
 
@@ -323,12 +330,14 @@ def run_export_pipeline(args: argparse.Namespace) -> tuple[Path, Path]:
         if args.calib_method == "entropy"
         else CalibrationMethod.MinMax
     )
+    per_channel = getattr(args, "per_channel", True)
     quantize_fp32_to_int8_static(
         fp32_model_path=fp32_path,
         int8_output_path=int8_path,
         calib_images=calib_images,
         imgsz=args.imgsz,
         calib_method=method,
+        per_channel=per_channel,
     )
     return fp32_path, int8_path
 

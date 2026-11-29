@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import cv2
@@ -15,15 +16,20 @@ from onnx import TensorProto, helper
 
 from benchmarks.run_edge_bench import (
     get_process_rss_mb,
+    render_pareto_svg,
+    render_results_markdown,
     run_benchmark,
+    split_coco128_image_paths,
     verify_onnx_fp32_graph,
     verify_onnx_int8_graph,
 )
 from src import export_onnx
 from src.app import (
     API_KEY_ENV_VAR,
+    MAX_BATCH_CONTENT_LENGTH,
     MAX_BATCH_SIZE,
     MAX_IMAGE_PIXELS,
+    MAX_SINGLE_CONTENT_LENGTH,
     MAX_UPLOAD_BYTES,
     MODEL_PATH_ENV_VAR,
     InMemoryRateLimiter,
@@ -458,6 +464,187 @@ def test_upload_size_limit_413_and_invalid_image_400(
     assert MAX_IMAGE_PIXELS == 33_554_432
 
 
+def test_early_content_length_precheck_413(deterministic_onnx_path: Path) -> None:
+    """Oversized Content-Length headers must return HTTP 413 BEFORE multipart body spooling."""
+    app = create_app(model_path=deterministic_onnx_path)
+    client = TestClient(app)
+
+    # Send non-multipart garbage body with oversized Content-Length header; if multipart spooling
+    # ran first, Starlette/python-multipart would return 400 malformed body instead of 413!
+    r_single = client.post(
+        "/detect",
+        content=b"unparsed",
+        headers={
+            "Content-Type": "multipart/form-data; boundary=xyz",
+            "Content-Length": str(MAX_SINGLE_CONTENT_LENGTH + 1),
+        },
+    )
+    assert r_single.status_code == 413
+    assert "Content-Length" in r_single.json()["detail"]
+
+    r_batch = client.post(
+        "/detect/batch",
+        content=b"unparsed",
+        headers={
+            "Content-Type": "multipart/form-data; boundary=xyz",
+            "Content-Length": str(MAX_BATCH_CONTENT_LENGTH + 1),
+        },
+    )
+    assert r_batch.status_code == 413
+
+    r_bad_cl = client.post(
+        "/detect",
+        content=b"abc",
+        headers={"Content-Length": "not-an-int"},
+    )
+    assert r_bad_cl.status_code == 400
+
+
+def test_per_channel_cli_disjoint_split_and_svg_report(
+    tmp_path: Path,
+    rng: np.random.Generator,
+) -> None:
+    # 1. Verify --per-channel (default True) and --no-per-channel
+    default_args = build_arg_parser().parse_args([])
+    assert default_args.per_channel is True
+    no_pc_args = build_arg_parser().parse_args(["--no-per-channel"])
+    assert no_pc_args.per_channel is False
+
+    # 2. Verify strictly disjoint [:N] vs [N:] dataset partitioning
+    img_dir = tmp_path / "coco_split"
+    img_dir.mkdir()
+    for i in range(10):
+        img = rng.integers(0, 256, size=(16, 16, 3), dtype=np.uint8)
+        cv2.imwrite(str(img_dir / f"{i:04d}.jpg"), img)
+
+    calib_p, eval_p, total_n = split_coco128_image_paths(img_dir, num_calib=5, disjoint_split=True)
+    assert total_n == 10
+    assert len(calib_p) == 5 and len(eval_p) == 5
+    assert set(calib_p).isdisjoint(set(eval_p))
+    assert [p.name for p in calib_p] == [f"{i:04d}.jpg" for i in range(5)]
+    assert [p.name for p in eval_p] == [f"{i:04d}.jpg" for i in range(5, 10)]
+
+    _, full_p, _ = split_coco128_image_paths(img_dir, num_calib=5, disjoint_split=False)
+    assert len(full_p) == 10
+
+    # 3. Verify dynamic model path rendering (yolov8s, zero hardcoded yolov8n) & stdlib SVG chart
+    dummy_backend = {
+        "model_size_mb": 22.5,
+        "rss_delta_mb": 12.0,
+        "mean_ms": 40.0,
+        "std_ms": 2.0,
+        "trial_mean_std_ms": 0.5,
+        "median_ms": 39.5,
+        "p95_ms": 44.0,
+        "fps": 25.0,
+        "speedup_vs_pytorch_fp32": 1.5,
+        "trial_means_ms": [40.0, 40.0],
+        "map50": 0.68,
+        "map50_95": 0.50,
+        "precision": 0.72,
+        "recall": 0.61,
+        "postprocess_mean_ms": 2.1,
+        "operating_point": {
+            "true_positives": 100,
+            "false_positives": 20,
+            "false_negatives": 30,
+        },
+        "per_class_ap": [
+            {
+                "class_id": 0,
+                "coco_category_id": 1,
+                "class_name": "person",
+                "gt_instances": 50,
+                "ap50": 0.80,
+                "ap50_95": 0.60,
+            }
+        ],
+    }
+    sample_payload = {
+        "environment": {
+            "timestamp_utc": "2026-11-29T00:00:00+00:00",
+            "os": "Linux",
+            "cpu": "x86_64",
+            "logical_cores": 8,
+            "python_version": "3.12.10",
+            "pytorch_version": "2.15.0",
+            "onnxruntime_version": "1.26.0",
+            "onnx_version": "1.23.2",
+            "opencv_version": "4.13.0",
+            "numpy_version": "2.5.3",
+            "peak_rss_mb": 512.0,
+        },
+        "config": {
+            "weights": "yolov8s.pt",
+            "fp32_path": "models/yolov8s_fp32.onnx",
+            "int8_path": "models/yolov8s_int8_static.onnx",
+            "num_calib": 64,
+            "per_channel": True,
+            "disjoint_split": True,
+            "imgsz": 640,
+            "warmup_iterations": 5,
+            "trials": 2,
+            "seed": 42,
+            "preprocess_mean_ms": 3.0,
+            "trial_backend_orders": [["PyTorch FP32", "ONNX FP32", "ONNX Static INT8"]],
+        },
+        "dataset": {
+            "name": "COCO128",
+            "total_dataset_images": 128,
+            "disjoint_split": True,
+            "calibration_images": 64,
+            "calibration_slice": "[:64]",
+            "evaluation_slice": "[64:]",
+            "images_evaluated": 64,
+            "foreground_images": 63,
+            "background_no_object_images": 1,
+            "unique_gt_instances": 450,
+            "active_coco_classes": 60,
+            "total_coco_classes": 80,
+        },
+        "graph_verification": {
+            "pytorch_fp32_dtype": "torch.float32",
+            "onnx_fp32": {"opset": 17, "total_nodes": 200, "fp32_initializers": 100, "quantized_ops": 0},
+            "onnx_int8_static": {
+                "opset": 17,
+                "total_nodes": 500,
+                "quantize_linear_nodes": 120,
+                "dequantize_linear_nodes": 200,
+                "qlinear_nodes": 0,
+                "int8_uint8_initializers": 190,
+            },
+            "nan_inf_detected": False,
+        },
+        "backends": {
+            "PyTorch FP32": dummy_backend,
+            "ONNX FP32": dummy_backend,
+            "ONNX Static INT8": dummy_backend,
+        },
+        "onnx_fp32_vs_int8": {
+            "map50_diff_pp": -1.2,
+            "map50_rel_pct": -1.76,
+            "map50_95_diff_pp": -1.5,
+            "map50_95_rel_pct": -3.0,
+            "precision_diff_pp": -0.2,
+            "recall_diff_pp": -1.8,
+            "latency_mean_change_pct": -8.0,
+            "speedup_int8_vs_onnx_fp32": 1.09,
+            "size_reduction_pct": -72.0,
+            "compression_ratio": 3.55,
+        },
+    }
+    md_text = render_results_markdown(sample_payload)
+    assert "models/yolov8s_fp32.onnx" in md_text
+    assert "models/yolov8s_int8_static.onnx" in md_text
+    assert "yolov8n" not in md_text
+    assert "AUDIT.md" in md_text
+
+    svg_text = render_pareto_svg(sample_payload)
+    root = ET.fromstring(svg_text)
+    assert root.tag.endswith("svg")
+    assert "ONNX Static INT8" in svg_text
+
+
 def test_api_key_authentication_401(
     deterministic_onnx_path: Path,
     sample_jpg_bytes: bytes,
@@ -555,6 +742,7 @@ def test_exported_fp32_and_int8_smoke(rng: np.random.Generator) -> None:
 def test_benchmark_pipeline_smoke(tmp_path: Path) -> None:
     md_out = tmp_path / "smoke_results.md"
     json_out = tmp_path / "smoke_results.json"
+    svg_out = tmp_path / "smoke_pareto.svg"
     data = run_benchmark(
         weights="yolov8n.pt",
         imgsz=640,
@@ -564,8 +752,9 @@ def test_benchmark_pipeline_smoke(tmp_path: Path) -> None:
         max_images=4,
         results_md_path=md_out,
         results_json_path=json_out,
+        pareto_svg_path=svg_out,
     )
-    assert md_out.is_file() and json_out.is_file()
+    assert md_out.is_file() and json_out.is_file() and svg_out.is_file()
     assert data["environment"]["peak_rss_mb"] > 0.0
     assert data["backends"]["ONNX FP32"]["map50"] >= 0.0
     assert data["backends"]["ONNX Static INT8"]["map50"] >= 0.0

@@ -37,3 +37,14 @@ jobs:
 
       - name: Run Pytest with coverage
         run: pytest --cov=src --cov-report=term-missing
+
+  docker-build:
+    name: Docker Build (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Build production serving image
+        run: docker build -t edgevision-bench:ci .

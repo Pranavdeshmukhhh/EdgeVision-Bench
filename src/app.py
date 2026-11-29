@@ -11,7 +11,7 @@ import time
 from collections import defaultdict, deque
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, ClassVar
 
 import cv2
 import numpy as np
@@ -34,6 +34,8 @@ from src.vision_core import postprocess_per_class_nms, preprocess
 MAX_UPLOAD_BYTES: int = 10 * 1024 * 1024
 MAX_IMAGE_PIXELS: int = 33_554_432
 MAX_BATCH_SIZE: int = 8
+MAX_SINGLE_CONTENT_LENGTH: int = MAX_UPLOAD_BYTES + 1024 * 1024
+MAX_BATCH_CONTENT_LENGTH: int = MAX_BATCH_SIZE * MAX_UPLOAD_BYTES + 2 * 1024 * 1024
 RATE_LIMIT_REQUESTS: int = 60
 RATE_LIMIT_WINDOW_SECONDS: float = 60.0
 API_KEY_ENV_VAR: str = "EDGEVISION_API_KEY"
@@ -249,6 +251,66 @@ def _resolve_default_model_path() -> Path | None:
     return None
 
 
+def _check_content_length_header(raw_header: str | None, max_bytes: int) -> None:
+    if raw_header is None or not raw_header.strip():
+        return
+    try:
+        length = int(raw_header.strip())
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid Content-Length header.",
+        ) from exc
+    if length < 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid negative Content-Length header.",
+        )
+    if length > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Content-Length {length} exceeds maximum allowed {max_bytes} bytes.",
+        )
+
+
+class _EarlyContentLengthGuardMiddleware:
+    """Reject oversized Content-Length headers at the ASGI layer before multipart spooling."""
+
+    _PATH_LIMITS: ClassVar[dict[str, int]] = {
+        "/detect": MAX_SINGLE_CONTENT_LENGTH,
+        "/detect/batch": MAX_BATCH_CONTENT_LENGTH,
+    }
+
+    def __init__(self, app_inner: Any) -> None:
+        self.app = app_inner
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http" and scope.get("method") == "POST":
+            path = scope.get("path", "").rstrip("/") or "/"
+            max_len = self._PATH_LIMITS.get(path)
+            if max_len is not None:
+                raw_cl: str | None = None
+                for k, v in scope.get("headers", ()):
+                    if k.lower() == b"content-length":
+                        raw_cl = v.decode("latin-1")
+                        break
+                try:
+                    _check_content_length_header(raw_cl, max_len)
+                except HTTPException as exc:
+                    body = json.dumps({"detail": exc.detail}).encode("utf-8")
+                    await send({
+                        "type": "http.response.start",
+                        "status": exc.status_code,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"content-length", str(len(body)).encode("ascii")),
+                        ],
+                    })
+                    await send({"type": "http.response.body", "body": body})
+                    return
+        await self.app(scope, receive, send)
+
+
 def _read_bounded_upload(upload: UploadFile, max_bytes: int = MAX_UPLOAD_BYTES) -> bytes:
     """Read upload synchronously in chunks and enforce MAX_UPLOAD_BYTES (HTTP 413)."""
     chunks: list[bytes] = []
@@ -362,6 +424,18 @@ def create_app(
                 headers={"Retry-After": f"{max(1, int(retry_after) + 1)}"},
             )
 
+    def enforce_single_content_length(request: Request) -> None:
+        _check_content_length_header(
+            request.headers.get("content-length"),
+            MAX_SINGLE_CONTENT_LENGTH,
+        )
+
+    def enforce_batch_content_length(request: Request) -> None:
+        _check_content_length_header(
+            request.headers.get("content-length"),
+            MAX_BATCH_CONTENT_LENGTH,
+        )
+
     @application.get("/health", response_model=HealthResponse)
     def health() -> HealthResponse:
         engine = _try_autoload()
@@ -375,7 +449,11 @@ def create_app(
     @application.post(
         "/detect",
         response_model=DetectResponse,
-        dependencies=[Depends(verify_api_key), Depends(enforce_rate_limit)],
+        dependencies=[
+            Depends(enforce_single_content_length),
+            Depends(verify_api_key),
+            Depends(enforce_rate_limit),
+        ],
     )
     def detect(
         request: Request,
@@ -409,7 +487,11 @@ def create_app(
     @application.post(
         "/detect/batch",
         response_model=BatchDetectResponse,
-        dependencies=[Depends(verify_api_key), Depends(enforce_rate_limit)],
+        dependencies=[
+            Depends(enforce_batch_content_length),
+            Depends(verify_api_key),
+            Depends(enforce_rate_limit),
+        ],
     )
     def detect_batch(
         request: Request,
@@ -476,6 +558,7 @@ def create_app(
             total_ms=total_ms,
         )
 
+    application.add_middleware(_EarlyContentLengthGuardMiddleware)
     application.state.rate_limiter = limiter
     application.state.engine_state = state
     return application

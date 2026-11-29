@@ -5,9 +5,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     EDGEVISION_MODEL_PATH=/app/models/yolov8n_int8_static.onnx
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        libglib2.0-0t64 \
-        libgomp1 \
+RUN apt-get update && (apt-get install -y --no-install-recommends libglib2.0-0t64 libgomp1 \
+        || apt-get install -y --no-install-recommends libglib2.0-0 libgomp1) \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
