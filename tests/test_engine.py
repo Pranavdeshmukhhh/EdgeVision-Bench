@@ -19,6 +19,7 @@ from benchmarks.run_edge_bench import (
     verify_onnx_fp32_graph,
     verify_onnx_int8_graph,
 )
+from src import export_onnx
 from src.app import (
     API_KEY_ENV_VAR,
     MAX_BATCH_SIZE,
@@ -138,6 +139,7 @@ def _build_quantizable_conv_onnx(model_path: Path, imgsz: int = 32) -> Path:
     )
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
     onnx.checker.check_model(model)
+    model_path.parent.mkdir(parents=True, exist_ok=True)
     onnx.save(model, str(model_path))
     return model_path
 
@@ -315,6 +317,46 @@ def test_calibration_reader_and_qdq_quantization(tmp_path: Path, rng: np.random.
     int8_info = verify_onnx_int8_graph(int8_conv)
     assert fp32_info["quantized_ops"] == 0
     assert int8_info["int8_uint8_initializers"] >= 1
+
+
+def test_export_cli_main_and_reader_rewind(
+    tmp_path: Path,
+    rng: np.random.Generator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calib_dir = tmp_path / "calib_cli"
+    calib_dir.mkdir()
+    for i in range(32):
+        img = rng.integers(0, 256, size=(32, 32, 3), dtype=np.uint8)
+        cv2.imwrite(str(calib_dir / f"c_{i:03d}.jpg"), img)
+    # Include one corrupt image to verify graceful warning + skip
+    (calib_dir / "corrupt.jpg").write_bytes(b"not-a-jpg")
+
+    imgs = collect_calibration_images(calib_dir, max_images=33)
+    reader = LetterboxCalibrationDataReader(imgs, input_name="images", imgsz=32, min_images=32)
+    first_batch = reader.get_next()
+    assert first_batch is not None and first_batch["images"].shape == (1, 3, 32, 32)
+    reader.rewind()
+    assert reader.samples_fed == 0
+
+    out_dir = tmp_path / "out_models"
+
+    def _fake_export_fp32(weights: str | Path, fp32_output_path: Path, imgsz: int = 32, opset: int = 17) -> Path:
+        return _build_quantizable_conv_onnx(fp32_output_path, imgsz=imgsz)
+
+    monkeypatch.setattr("src.export_onnx.export_fp32_onnx", _fake_export_fp32)
+    rc = export_onnx.main([
+        "--weights", "yolov8s.pt",
+        "--calib-dir", str(calib_dir),
+        "--output-dir", str(out_dir),
+        "--imgsz", "32",
+        "--num-calib", "33",
+        "--calib-method", "entropy",
+    ])
+    assert rc == 0
+    assert (out_dir / "yolov8s_fp32.onnx").is_file()
+    assert (out_dir / "yolov8s_int8_static.onnx").is_file()
+    assert get_process_rss_mb() > 0.0
 
 
 # ---------------------------------------------------------------------------
