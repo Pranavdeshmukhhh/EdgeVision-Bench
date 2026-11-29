@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -26,6 +27,8 @@ from benchmarks.run_edge_bench import (
 from src import export_onnx
 from src.app import (
     API_KEY_ENV_VAR,
+    DISABLE_DOCS_ENV_VAR,
+    INTRA_THREADS_ENV_VAR,
     MAX_BATCH_CONTENT_LENGTH,
     MAX_BATCH_SIZE,
     MAX_IMAGE_PIXELS,
@@ -34,7 +37,10 @@ from src.app import (
     MODEL_PATH_ENV_VAR,
     InMemoryRateLimiter,
     ONNXVisionEngine,
+    RateLimiter,
+    build_ort_session_options,
     create_app,
+    sanitize_filename,
 )
 from src.export_onnx import (
     LetterboxCalibrationDataReader,
@@ -47,8 +53,10 @@ from src.export_onnx import (
 from src.vision_core import (
     COCO80_TO_COCO91,
     COCO_CLASSES,
+    postprocess_batch_per_class_nms,
     postprocess_per_class_nms,
     preprocess,
+    preprocess_batch,
 )
 
 
@@ -58,8 +66,12 @@ def _encode_image(image_bgr: np.ndarray, ext: str = ".jpg") -> bytes:
     return buf.tobytes()
 
 
-def _build_deterministic_yolo_onnx(model_path: Path, imgsz: int = 64) -> Path:
-    """Build a valid Opset-17 ONNX model emitting deterministic YOLOv8 (1, 84, 6) predictions."""
+def _build_deterministic_yolo_onnx(
+    model_path: Path,
+    imgsz: int = 64,
+    dynamic_batch: bool = False,
+) -> Path:
+    """Build a valid Opset-17 ONNX model emitting deterministic YOLOv8 (B, 84, 6) predictions."""
     pred = np.zeros((1, 84, 6), dtype=np.float32)
     # Anchor 0: person (class 0), high confidence
     pred[0, :4, 0] = [32.0, 32.0, 24.0, 24.0]
@@ -79,11 +91,12 @@ def _build_deterministic_yolo_onnx(model_path: Path, imgsz: int = 64) -> Path:
         "base_pred", TensorProto.FLOAT, list(pred.shape), pred.flatten().tolist()
     )
 
-    # Consume input tensor via ReduceMean * 0.0 + base_pred so ONNX Runtime executes a real graph
+    # Collapse C, H, W (axes 1, 2, 3) per batch element so output stays (B, 1, 1) * 0 + (1, 84, 6) -> (B, 84, 6)
     reduce_node = helper.make_node(
         "ReduceMean",
         inputs=["images"],
         outputs=["input_mean"],
+        axes=[1, 2, 3],
         keepdims=1,
     )
     mul_node = helper.make_node(
@@ -91,7 +104,7 @@ def _build_deterministic_yolo_onnx(model_path: Path, imgsz: int = 64) -> Path:
         inputs=["input_mean", "zero_scale"],
         outputs=["zeroed"],
     )
-    reshape_shape = helper.make_tensor("reshape_shape", TensorProto.INT64, [3], [1, 1, 1])
+    reshape_shape = helper.make_tensor("reshape_shape", TensorProto.INT64, [3], [-1, 1, 1])
     reshape_node = helper.make_node(
         "Reshape",
         inputs=["zeroed", "reshape_shape"],
@@ -103,11 +116,12 @@ def _build_deterministic_yolo_onnx(model_path: Path, imgsz: int = 64) -> Path:
         outputs=["output0"],
     )
 
+    b_dim: int | str = "batch" if dynamic_batch else 1
     graph = helper.make_graph(
         nodes=[reduce_node, mul_node, reshape_node, add_node],
         name="deterministic_yolov8_test",
-        inputs=[helper.make_tensor_value_info("images", TensorProto.FLOAT, [1, 3, imgsz, imgsz])],
-        outputs=[helper.make_tensor_value_info("output0", TensorProto.FLOAT, [1, 84, 6])],
+        inputs=[helper.make_tensor_value_info("images", TensorProto.FLOAT, [b_dim, 3, imgsz, imgsz])],
+        outputs=[helper.make_tensor_value_info("output0", TensorProto.FLOAT, [b_dim, 84, 6])],
         initializer=[zero_scale, base_pred, reshape_shape],
     )
     model = helper.make_model(
@@ -347,7 +361,13 @@ def test_export_cli_main_and_reader_rewind(
 
     out_dir = tmp_path / "out_models"
 
-    def _fake_export_fp32(weights: str | Path, fp32_output_path: Path, imgsz: int = 32, opset: int = 17) -> Path:
+    def _fake_export_fp32(
+        weights: str | Path,
+        fp32_output_path: Path,
+        imgsz: int = 32,
+        opset: int = 17,
+        dynamic: bool = True,
+    ) -> Path:
         return _build_quantizable_conv_onnx(fp32_output_path, imgsz=imgsz)
 
     monkeypatch.setattr("src.export_onnx.export_fp32_onnx", _fake_export_fp32)
@@ -390,10 +410,10 @@ def test_endpoints_are_plain_synchronous_functions(deterministic_onnx_path: Path
     app = create_app(model_path=deterministic_onnx_path)
     checked = 0
     for route in app.routes:
-        if getattr(route, "path", None) in {"/health", "/detect", "/detect/batch"}:
+        if getattr(route, "path", None) in {"/health", "/metrics", "/detect", "/detect/batch"}:
             assert not inspect.iscoroutinefunction(route.endpoint)
             checked += 1
-    assert checked == 3
+    assert checked == 4
 
 
 def test_health_detect_and_batch_endpoints(
@@ -410,6 +430,7 @@ def test_health_detect_and_batch_endpoints(
         "model_loaded": True,
         "model": "det_yolo.onnx",
         "providers": ["CPUExecutionProvider"],
+        "dynamic_batch": False,
     }
 
     resp = client.post("/detect", files={"file": ("frame.jpg", sample_jpg_bytes, "image/jpeg")})
@@ -452,7 +473,14 @@ def test_upload_size_limit_413_and_invalid_image_400(
     resp_empty = client.post("/detect", files={"file": ("empty.jpg", b"", "image/jpeg")})
     assert resp_empty.status_code == 400
 
-    resp_corrupt = client.post("/detect", files={"file": ("bad.jpg", b"not-an-image", "image/jpeg")})
+    # Magic bytes check rejects non-image payload with HTTP 415 before cv2.imdecode
+    resp_not_img = client.post("/detect", files={"file": ("bad.jpg", b"%PDF-1.7-fake", "image/jpeg")})
+    assert resp_not_img.status_code == 415
+
+    # Corrupt payload that DOES start with JPEG magic bytes still hits cv2.imdecode -> HTTP 400
+    resp_corrupt = client.post(
+        "/detect", files={"file": ("bad.jpg", b"\xff\xd8\xff\xe0corrupt", "image/jpeg")}
+    )
     assert resp_corrupt.status_code == 400
 
     # Bug #5 regression: oversized pixel count rejected with HTTP 413
@@ -758,3 +786,145 @@ def test_benchmark_pipeline_smoke(tmp_path: Path) -> None:
     assert data["environment"]["peak_rss_mb"] > 0.0
     assert data["backends"]["ONNX FP32"]["map50"] >= 0.0
     assert data["backends"]["ONNX Static INT8"]["map50"] >= 0.0
+
+
+def test_magic_byte_415_formats_and_filename_sanitization(
+    deterministic_onnx_path: Path,
+    rng: np.random.Generator,
+) -> None:
+    assert sanitize_filename("../../etc/passwd\x00.jpg") == "passwd_.jpg"
+    assert sanitize_filename("../../dir/test\x07file.png") == "test_file.png"
+    assert sanitize_filename(r"C:\evil\..\frame (1).png") == "frame_1_.png"
+    assert sanitize_filename("..") == "upload.bin"
+
+    app = create_app(model_path=deterministic_onnx_path)
+    client = TestClient(app)
+
+    # Unsupported formats -> 415
+    for bad_name, bad_bytes in (
+        ("doc.pdf", b"%PDF-1.4\n..."),
+        ("icon.svg", b"<svg xmlns='http://www.w3.org/2000/svg'></svg>"),
+        ("script.txt", b"#!/bin/sh\nrm -rf /"),
+    ):
+        r = client.post("/detect", files={"file": (bad_name, bad_bytes, "application/octet-stream")})
+        assert r.status_code == 415
+
+    # Valid PNG, BMP, & WEBP accepted (200)
+    frame = rng.integers(0, 256, size=(48, 48, 3), dtype=np.uint8)
+    for ext, mime in ((".png", "image/png"), (".bmp", "image/bmp"), (".webp", "image/webp")):
+        payload = _encode_image(frame, ext)
+        r_ok = client.post("/detect", files={"file": (f"../../ok{ext}", payload, mime)})
+        assert r_ok.status_code == 200
+
+    # Batch preserves sanitized filenames
+    png_bytes = _encode_image(frame, ".png")
+    r_batch = client.post(
+        "/detect/batch",
+        files=[("files", ("../../dir/test@file!.png", png_bytes, "image/png"))],
+    )
+    assert r_batch.status_code == 200
+    assert r_batch.json()["results"][0]["filename"] == "test_file_.png"
+
+
+def test_security_headers_request_id_docs_lock_and_metrics(
+    deterministic_onnx_path: Path,
+    sample_jpg_bytes: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert isinstance(InMemoryRateLimiter(), RateLimiter)
+    monkeypatch.setenv(INTRA_THREADS_ENV_VAR, "2")
+    opts = build_ort_session_options()
+    assert opts.intra_op_num_threads == 2
+    assert opts.inter_op_num_threads == 1
+
+    monkeypatch.setenv(DISABLE_DOCS_ENV_VAR, "1")
+    app = create_app(model_path=deterministic_onnx_path)
+    client = TestClient(app)
+
+    # Docs disabled in prod lock mode
+    for doc_path in ("/docs", "/redoc", "/openapi.json"):
+        assert client.get(doc_path).status_code == 404
+
+    # Security headers + UUIDv4 X-Request-ID echo & invalid ID regeneration
+    valid_uuid = str(uuid.uuid4())
+    r_echo = client.get("/health", headers={"X-Request-ID": valid_uuid})
+    assert r_echo.status_code == 200
+    assert r_echo.headers["x-request-id"] == valid_uuid
+    assert r_echo.headers["x-content-type-options"] == "nosniff"
+    assert r_echo.headers["x-frame-options"] == "DENY"
+    assert r_echo.headers["cache-control"] == "no-store"
+    assert r_echo.headers["content-security-policy"] == "default-src 'none'"
+
+    r_regen = client.post(
+        "/detect",
+        headers={"X-Request-ID": "bad\ninjection"},
+        files={"file": ("f.jpg", sample_jpg_bytes, "image/jpeg")},
+    )
+    assert r_regen.status_code == 200
+    assert uuid.UUID(r_regen.headers["x-request-id"], version=4)
+    assert r_regen.headers["x-request-id"] != "bad\ninjection"
+
+    # Trigger one 415 rejection and verify /metrics reports Prometheus counters
+    r_415 = client.post("/detect", files={"file": ("x.txt", b"hello", "text/plain")})
+    assert r_415.status_code == 415
+
+    r_metrics = client.get("/metrics")
+    assert r_metrics.status_code == 200
+    assert r_metrics.headers["content-type"].startswith("text/plain")
+    m_text = r_metrics.text
+    assert "edgevision_requests_total" in m_text
+    assert "edgevision_rejected_total" in m_text
+    assert 'reason="unsupported_media_type"' in m_text
+    assert "edgevision_inference_ms_total" in m_text
+
+
+def test_dynamic_batch_single_call_and_static_fallback(
+    tmp_path: Path,
+    rng: np.random.Generator,
+    sample_jpg_bytes: bytes,
+) -> None:
+    frames = [rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8) for _ in range(3)]
+    batch_t, metas = preprocess_batch(frames, imgsz=64)
+    assert batch_t.shape == (3, 3, 64, 64) and len(metas) == 3
+
+    # 1. Dynamic batch ONNX model executes in ONE session.run() call for 3 images
+    dyn_path = _build_deterministic_yolo_onnx(tmp_path / "dyn_yolo.onnx", imgsz=64, dynamic_batch=True)
+    dyn_engine = ONNXVisionEngine(dyn_path)
+    assert dyn_engine.supports_dynamic_batch is True
+
+    run_calls = 0
+    orig_session = dyn_engine.session
+
+    class _CountingSession:
+        def __getattr__(self, name: str) -> object:
+            return getattr(orig_session, name)
+
+        def run(self, output_names: object, input_feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            nonlocal run_calls
+            run_calls += 1
+            return orig_session.run(output_names, input_feed)
+
+    dyn_engine.session = _CountingSession()  # type: ignore[assignment]
+    batch_res = dyn_engine.predict_batch_bgr(frames)
+    assert run_calls == 1
+    assert batch_res["batched_execution"] is True
+    assert batch_res["batch_size"] == 3
+    assert all(item["count"] == 2 for item in batch_res["items"])
+
+    # Verify batch postprocessor directly as well
+    raw_b = orig_session.run(None, {dyn_engine.input_name: batch_t})[0]
+    decoded = postprocess_batch_per_class_nms(raw_b, metas)
+    assert len(decoded) == 3 and all(len(d) == 2 for d in decoded)
+
+    # 2. Static batch=1 ONNX model falls back cleanly via FastAPI /detect/batch
+    static_path = _build_deterministic_yolo_onnx(tmp_path / "static_yolo.onnx", imgsz=64, dynamic_batch=False)
+    app_static = create_app(model_path=static_path)
+    client_static = TestClient(app_static)
+    assert client_static.get("/health").json()["dynamic_batch"] is False
+    r_static = client_static.post(
+        "/detect/batch",
+        files=[("files", (f"img_{i}.jpg", sample_jpg_bytes, "image/jpeg")) for i in range(3)],
+    )
+    assert r_static.status_code == 200
+    assert r_static.json()["batched_execution"] is False
+    assert r_static.json()["batch_size"] == 3

@@ -6,6 +6,7 @@ import argparse
 import logging
 import shutil
 import tempfile
+import warnings
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -160,9 +161,11 @@ def export_fp32_onnx(
     fp32_output_path: Path,
     imgsz: int = 640,
     opset: int = 17,
+    dynamic: bool = True,
 ) -> Path:
-    """Export PyTorch YOLO weights to verified Opset-17 FP32 ONNX."""
+    """Export PyTorch YOLO weights to verified Opset-17 FP32 ONNX (dynamic batch axis by default)."""
     try:
+        import torch
         from ultralytics import YOLO
     except ImportError as exc:
         raise ImportError(
@@ -171,17 +174,46 @@ def export_fp32_onnx(
 
     fp32_output_path.parent.mkdir(parents=True, exist_ok=True)
     yolo = YOLO(str(weights))
-    exported = yolo.export(format="onnx", imgsz=imgsz, opset=opset, simplify=False)
-    exported_path = Path(exported)
-    if exported_path.resolve() != fp32_output_path.resolve():
-        shutil.move(str(exported_path), str(fp32_output_path))
+    if dynamic:
+        # Export batch-axis-only dynamic graph (['batch', 3, imgsz, imgsz]) so spatial 640x640 stays static.
+        yolo.fuse()
+        pt_model = yolo.model.to("cpu").float().eval()
+        for mod in pt_model.modules():
+            if hasattr(mod, "export"):
+                mod.export = True
+                mod.format = "onnx"
+            if hasattr(mod, "dynamic"):
+                mod.dynamic = False
+        dummy = torch.zeros(1, 3, imgsz, imgsz, dtype=torch.float32)
+        with torch.inference_mode():
+            _ = pt_model(dummy)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            torch.onnx.export(
+                pt_model,
+                dummy,
+                str(fp32_output_path),
+                opset_version=opset,
+                input_names=["images"],
+                output_names=["output0"],
+                dynamic_axes={"images": {0: "batch"}, "output0": {0: "batch"}},
+                dynamo=False,
+            )
+    else:
+        exported = yolo.export(
+            format="onnx", imgsz=imgsz, opset=opset, simplify=False, dynamic=False
+        )
+        exported_path = Path(exported)
+        if exported_path.resolve() != fp32_output_path.resolve():
+            shutil.move(str(exported_path), str(fp32_output_path))
 
     onnx_model = onnx.load(str(fp32_output_path))
     onnx.checker.check_model(onnx_model)
     logger.info(
-        "Verified FP32 ONNX graph (%s, opset=%d, %.2f MB)",
+        "Verified FP32 ONNX graph (%s, opset=%d, dynamic_batch=%s, %.2f MB)",
         fp32_output_path,
         opset,
+        dynamic,
         fp32_output_path.stat().st_size / (1024 * 1024),
     )
     return fp32_output_path
@@ -207,8 +239,8 @@ def quantize_fp32_to_int8_static(
                 output_model_path=str(preproc_path),
                 skip_symbolic_shape=False,
             )
-        except (ImportError, RuntimeError, ValueError, onnx.checker.ValidationError) as exc:
-            # Fallback when sympy is absent or Resize/Split ops trip symbolic shape inference
+        except Exception as exc:  # noqa: BLE001
+            # ORT SymbolicShapeInference raises bare Exception on symbolic batch or Resize/Split ops
             logger.info("Retrying quant_pre_process with skip_symbolic_shape=True (%s)", exc)
             quant_pre_process(
                 input_model=str(fp32_model_path),
@@ -308,6 +340,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=True,
         help="Enable per-channel INT8 weight quantization on Conv layers (default: True).",
     )
+    parser.add_argument(
+        "--dynamic",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Export ONNX graph with dynamic batch axis 0 (default: True).",
+    )
     return parser
 
 
@@ -324,6 +362,7 @@ def run_export_pipeline(args: argparse.Namespace) -> tuple[Path, Path]:
         fp32_output_path=fp32_path,
         imgsz=args.imgsz,
         opset=args.opset,
+        dynamic=getattr(args, "dynamic", True),
     )
     method = (
         CalibrationMethod.Entropy

@@ -12,7 +12,9 @@ import os
 import platform
 import random
 import sys
+import tempfile
 import time
+from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -29,6 +31,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.app import build_ort_session_options
 from src.export_onnx import (
     derive_export_paths,
     ensure_coco128_calib_dir,
@@ -413,6 +416,151 @@ def _pct_change(new_val: float, base_val: float) -> float:
     return ((new_val - base_val) / base_val * 100.0) if base_val != 0.0 else 0.0
 
 
+def benchmark_dynamic_batches(
+    sess_fp32: ort.InferenceSession,
+    sess_int8: ort.InferenceSession,
+    fp32_inp: str,
+    int8_inp: str,
+    tensors: Sequence[np.ndarray],
+    batch_sizes: tuple[int, ...] = (1, 4, 8),
+    repeats: int = 8,
+) -> list[dict[str, Any]]:
+    """Measure true single-call batched throughput (batch=1, 4, 8) on FP32 & Static INT8 ONNX."""
+    if not tensors:
+        return []
+    rows: list[dict[str, Any]] = []
+    for bsz in batch_sizes:
+        imgs = [tensors[i % len(tensors)] for i in range(bsz)]
+        batch_x = np.ascontiguousarray(np.concatenate(imgs, axis=0), dtype=np.float32)
+
+        entry: dict[str, Any] = {"batch_size": bsz}
+        for key, sess, inp_name in (
+            ("onnx_fp32", sess_fp32, fp32_inp),
+            ("onnx_int8", sess_int8, int8_inp),
+        ):
+            try:
+                # Warmup
+                for _ in range(2):
+                    _ = sess.run(None, {inp_name: batch_x})
+                times_ms: list[float] = []
+                for _ in range(repeats):
+                    t0 = time.perf_counter()
+                    _ = sess.run(None, {inp_name: batch_x})
+                    times_ms.append((time.perf_counter() - t0) * 1000.0)
+                mean_batch_ms = float(np.mean(times_ms))
+                per_img_ms = mean_batch_ms / bsz
+                fps = 1000.0 * bsz / mean_batch_ms if mean_batch_ms > 0 else 0.0
+                entry[key] = {
+                    "supported": True,
+                    "batch_ms": round(mean_batch_ms, 2),
+                    "per_image_ms": round(per_img_ms, 2),
+                    "fps": round(fps, 2),
+                }
+            except Exception as exc:  # noqa: BLE001
+                entry[key] = {"supported": False, "error": str(exc)}
+        rows.append(entry)
+    return rows
+
+
+def benchmark_thread_sweep(
+    int8_path: Path,
+    tensors: Sequence[np.ndarray],
+    thread_counts: tuple[int, ...] = (1, 2, 4, 8),
+    eval_frames: int = 24,
+) -> list[dict[str, Any]]:
+    """Sweep ORT intra_op_num_threads (1, 2, 4, 8) on ONNX Static INT8."""
+    if not tensors:
+        return []
+    sample = list(tensors[: min(eval_frames, len(tensors))])
+    warmup_n = min(4, len(sample))
+    rows: list[dict[str, Any]] = []
+
+    for threads in thread_counts:
+        sess_opts = build_ort_session_options(intra_threads=threads)
+        sess = ort.InferenceSession(
+            str(int8_path), sess_options=sess_opts, providers=["CPUExecutionProvider"]
+        )
+        inp = sess.get_inputs()[0].name
+        for i in range(warmup_n):
+            _ = sess.run(None, {inp: sample[i]})
+
+        lat_ms: list[float] = []
+        for t in sample:
+            t0 = time.perf_counter()
+            _ = sess.run(None, {inp: t})
+            lat_ms.append((time.perf_counter() - t0) * 1000.0)
+        mean_ms = float(np.mean(lat_ms))
+        p95_ms = float(np.percentile(lat_ms, 95))
+        fps = 1000.0 / mean_ms if mean_ms > 0 else 0.0
+        rows.append({
+            "threads": threads,
+            "mean_ms": round(mean_ms, 2),
+            "p95_ms": round(p95_ms, 2),
+            "fps": round(fps, 2),
+        })
+    return rows
+
+
+def profile_onnx_operators(
+    int8_path: Path,
+    tensors: Sequence[np.ndarray],
+    num_frames: int = 5,
+    intra_threads: int | None = None,
+    top_k: int = 5,
+) -> list[dict[str, Any]]:
+    """Run a 5-frame ORT enable_profiling=True pass and return the Top K slowest ONNX operators."""
+    if not tensors:
+        return []
+    frames = list(tensors[: min(num_frames, len(tensors))])
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        sess_opts = build_ort_session_options(intra_threads=intra_threads)
+        sess_opts.enable_profiling = True
+        sess_opts.profile_file_prefix = str(Path(tmpdir) / "ort_profile")
+        sess = ort.InferenceSession(
+            str(int8_path), sess_options=sess_opts, providers=["CPUExecutionProvider"]
+        )
+        inp = sess.get_inputs()[0].name
+        # Untimed single warmup inside session before profiled frames
+        _ = sess.run(None, {inp: frames[0]})
+        for t in frames:
+            _ = sess.run(None, {inp: t})
+        profile_path = Path(sess.end_profiling())
+        del sess
+        raw_events = json.loads(profile_path.read_text(encoding="utf-8"))
+
+    op_totals_us: dict[str, float] = defaultdict(float)
+    op_counts: dict[str, int] = defaultdict(int)
+    total_node_us = 0.0
+
+    for ev in raw_events:
+        if not isinstance(ev, dict) or ev.get("cat") != "Node":
+            continue
+        dur_us = float(ev.get("dur", 0.0))
+        if dur_us <= 0.0:
+            continue
+        args = ev.get("args") or {}
+        op_name = str(args.get("op_name") or ev.get("name", "Unknown"))
+        op_totals_us[op_name] += dur_us
+        op_counts[op_name] += 1
+        total_node_us += dur_us
+
+    ranked = sorted(op_totals_us.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
+    n_runs = len(frames) + 1
+    results: list[dict[str, Any]] = []
+    for op_name, total_us in ranked:
+        total_ms = total_us / 1000.0
+        share_pct = (total_us / total_node_us * 100.0) if total_node_us > 0 else 0.0
+        results.append({
+            "op_name": op_name,
+            "total_ms": round(total_ms, 2),
+            "mean_ms_per_frame": round(total_ms / n_runs, 2),
+            "share_pct": round(share_pct, 2),
+            "invocations": op_counts[op_name],
+        })
+    return results
+
+
 def render_pareto_svg(data: dict[str, Any]) -> str:
     """Render a clean, zero-dependency stdlib SVG Pareto & 3-metric comparison chart."""
     cfg = data["config"]
@@ -647,9 +795,9 @@ def run_benchmark(
         raise AssertionError("Non-FP32 parameter detected in PyTorch baseline model")
     rss_after_pt = get_process_rss_mb()
 
-    # 2. Load ONNX FP32 & ONNX Static INT8 sessions
-    sess_opts = ort.SessionOptions()
-    sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    # 2. Load ORT-tuned ONNX FP32 & ONNX Static INT8 sessions
+    sess_opts = build_ort_session_options()
+    ort_intra_threads = sess_opts.intra_op_num_threads
 
     sess_fp32 = ort.InferenceSession(
         str(fp32_path), sess_options=sess_opts, providers=["CPUExecutionProvider"]
@@ -796,6 +944,14 @@ def run_benchmark(
         "peak_rss_mb": round(get_process_rss_mb(), 2),
     }
 
+    dynamic_batching = benchmark_dynamic_batches(
+        sess_fp32, sess_int8, fp32_inp, int8_inp, tensors, batch_sizes=(1, 4, 8)
+    )
+    thread_sweep = benchmark_thread_sweep(int8_path, tensors, thread_counts=(1, 2, 4, 8))
+    operator_profile = profile_onnx_operators(
+        int8_path, tensors, num_frames=5, intra_threads=ort_intra_threads, top_k=5
+    )
+
     payload: dict[str, Any] = {
         "environment": env_meta,
         "config": {
@@ -805,6 +961,7 @@ def run_benchmark(
             "num_calib": num_calib,
             "per_channel": bool(per_channel),
             "disjoint_split": bool(disjoint_split),
+            "ort_intra_threads": ort_intra_threads,
             "imgsz": imgsz,
             "warmup_iterations": num_warmup,
             "trials": trials,
@@ -834,6 +991,9 @@ def run_benchmark(
         },
         "backends": summary_by_backend,
         "onnx_fp32_vs_int8": comparison,
+        "dynamic_batching": dynamic_batching,
+        "thread_sweep": thread_sweep,
+        "operator_profile": operator_profile,
     }
 
     results_json_path.parent.mkdir(parents=True, exist_ok=True)
@@ -891,6 +1051,37 @@ def render_results_markdown(data: dict[str, Any]) -> str:
     op_fp32 = b_fp32["operating_point"]
     op_int8 = b_int8["operating_point"]
     op_pt = b_pt["operating_point"]
+
+    batch_rows: list[str] = []
+    for row in data.get("dynamic_batching", []):
+        f_info = row.get("onnx_fp32", {})
+        q_info = row.get("onnx_int8", {})
+        f_str = (
+            f"{f_info['batch_ms']:.2f} ms ({f_info['fps']:.2f} FPS)"
+            if f_info.get("supported")
+            else "N/A (static)"
+        )
+        q_str = (
+            f"{q_info['batch_ms']:.2f} ms ({q_info['fps']:.2f} FPS)"
+            if q_info.get("supported")
+            else "N/A (static)"
+        )
+        q_per = f"{q_info['per_image_ms']:.2f} ms" if q_info.get("supported") else "N/A"
+        batch_rows.append(f"| `batch={row['batch_size']}` | {f_str} | {q_str} | {q_per} |")
+    batch_table = "\n".join(batch_rows) or "| N/A | N/A | N/A | N/A |"
+
+    thread_rows = [
+        f"| `{r['threads']}` | {r['mean_ms']:.2f} | {r['p95_ms']:.2f} | {r['fps']:.2f} |"
+        for r in data.get("thread_sweep", [])
+    ]
+    thread_table = "\n".join(thread_rows) or "| N/A | N/A | N/A | N/A |"
+
+    prof_rows = [
+        f"| `{op['op_name']}` | {op['total_ms']:.2f} | {op['mean_ms_per_frame']:.2f} | "
+        f"{op['share_pct']:.2f}% | {op['invocations']} |"
+        for op in data.get("operator_profile", [])
+    ]
+    prof_table = "\n".join(prof_rows) or "| N/A | N/A | N/A | N/A | N/A |"
 
     split_summary = (
         f"Disjoint holdout enabled (`disjoint_split=True`): strictly first `{ds['calibration_images']}` sorted "
@@ -1010,6 +1201,24 @@ Generated (UTC): `{env['timestamp_utc']}`
 | **P95 Latency (ms)** | {b_pt['p95_ms']:.2f} | {b_fp32['p95_ms']:.2f} | {b_int8['p95_ms']:.2f} | {_pct_change(b_int8['p95_ms'], b_fp32['p95_ms']):+.2f}% |
 | **Throughput (FPS)** | {b_pt['fps']:.2f} | {b_fp32['fps']:.2f} | {b_int8['fps']:.2f} | {_pct_change(b_int8['fps'], b_fp32['fps']):+.2f}% |
 | **Postprocess NMS Mean (ms)** | {b_pt['postprocess_mean_ms']:.3f} | {b_fp32['postprocess_mean_ms']:.3f} | {b_int8['postprocess_mean_ms']:.3f} | Shared `vision_core` |
+
+### 8.1 Dynamic Batching Throughput (`batch = 1 vs 4 vs 8`, Tuned ORT CPU)
+
+| Batch Size | ONNX FP32 Batch Latency (FPS) | ONNX Static INT8 Batch Latency (FPS) | INT8 Latency / Image |
+| :--- | :---: | :---: | :---: |
+{batch_table}
+
+### 8.2 ORT Intra-Op Thread Sweep (`ONNX Static INT8`, `ORT_SEQUENTIAL`, `inter_op=1`, CPU Arena Enabled)
+
+| `intra_op_num_threads` | Mean Latency (ms) | P95 Latency (ms) | Throughput (FPS) |
+| :---: | :---: | :---: | :---: |
+{thread_table}
+
+### 8.3 Top 5 Slowest ONNX Operators (`ONNX Static INT8`, 5-Frame Profiler Pass)
+
+| Operator (`op_name`) | Total Time (ms) | Mean / Frame (ms) | Share of Node Time | Invocations |
+| :--- | :---: | :---: | :---: | :---: |
+{prof_table}
 
 ---
 

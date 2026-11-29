@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import contextvars
 import hmac
 import json
 import logging
 import os
+import re
 import threading
 import time
+import uuid
 from collections import defaultdict, deque
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any, ClassVar
+from typing import Annotated, Any, ClassVar, Protocol, runtime_checkable
 
 import cv2
 import numpy as np
@@ -27,9 +31,15 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
-from src.vision_core import postprocess_per_class_nms, preprocess
+from src.vision_core import (
+    postprocess_batch_per_class_nms,
+    postprocess_per_class_nms,
+    preprocess,
+    preprocess_batch,
+)
 
 MAX_UPLOAD_BYTES: int = 10 * 1024 * 1024
 MAX_IMAGE_PIXELS: int = 33_554_432
@@ -38,16 +48,32 @@ MAX_SINGLE_CONTENT_LENGTH: int = MAX_UPLOAD_BYTES + 1024 * 1024
 MAX_BATCH_CONTENT_LENGTH: int = MAX_BATCH_SIZE * MAX_UPLOAD_BYTES + 2 * 1024 * 1024
 RATE_LIMIT_REQUESTS: int = 60
 RATE_LIMIT_WINDOW_SECONDS: float = 60.0
+DEFAULT_INTRA_THREADS: int = 4
+
 API_KEY_ENV_VAR: str = "EDGEVISION_API_KEY"
 MODEL_PATH_ENV_VAR: str = "EDGEVISION_MODEL_PATH"
+INTRA_THREADS_ENV_VAR: str = "EDGEVISION_INTRA_THREADS"
+DISABLE_DOCS_ENV_VAR: str = "EDGEVISION_DISABLE_DOCS"
+
 DEFAULT_MODEL_CANDIDATES: tuple[Path, ...] = (
     Path("models/yolov8n_int8_static.onnx"),
     Path("models/yolov8n_fp32.onnx"),
 )
 
+_REQUEST_ID_CTX: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "edgevision_request_id", default=None
+)
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"cache-control", b"no-store"),
+    (b"content-security-policy", b"default-src 'none'"),
+)
+
 
 class _JsonLogFormatter(logging.Formatter):
-    """Emit structured single-line JSON log records."""
+    """Emit structured single-line JSON log records with correlation request_id."""
 
     _RESERVED: frozenset[str] = frozenset({
         "name", "msg", "args", "levelname", "levelno", "pathname", "filename",
@@ -63,6 +89,9 @@ class _JsonLogFormatter(logging.Formatter):
             "logger": record.name,
             "message": record.getMessage(),
         }
+        req_id = _REQUEST_ID_CTX.get()
+        if req_id is not None:
+            payload["request_id"] = req_id
         for key, value in record.__dict__.items():
             if key not in self._RESERVED and not key.startswith("_"):
                 payload[key] = value
@@ -110,6 +139,7 @@ class BatchItemResult(DetectResponse):
 class BatchDetectResponse(BaseModel):
     model: str
     batch_size: int
+    batched_execution: bool
     results: list[BatchItemResult]
     preprocess_ms: float
     inference_ms: float
@@ -122,12 +152,20 @@ class HealthResponse(BaseModel):
     model_loaded: bool
     model: str | None
     providers: list[str]
+    dynamic_batch: bool = False
+
+
+@runtime_checkable
+class RateLimiter(Protocol):
+    """Protocol for pluggable per-IP rate limiters (in-memory or Redis-backed)."""
+
+    def allow(self, client_ip: str) -> tuple[bool, float]: ...
 
 
 class InMemoryRateLimiter:
     """Thread-safe sliding-window per-IP rate limiter.
 
-    shortcut: in-memory deque state is per-process; replace with Redis when running multiple workers.
+    shortcut: in-memory deque state is per-process; swap with a Redis RateLimiter for multi-worker deployments.
     """
 
     def __init__(
@@ -160,16 +198,97 @@ class InMemoryRateLimiter:
             return True, 0.0
 
 
-class ONNXVisionEngine:
-    """CPU ONNX Runtime wrapper sharing vision_core preprocessing and per-class NMS."""
+class PrometheusMetrics:
+    """Zero-dependency thread-safe Prometheus text exposition collector."""
 
-    def __init__(self, model_path: str | Path) -> None:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._requests: dict[tuple[str, int], int] = defaultdict(int)
+        self._rejected: dict[str, int] = defaultdict(int)
+        self._inference_ms: dict[str, float] = defaultdict(float)
+
+    def record_request(self, path: str, status_code: int) -> None:
+        with self._lock:
+            self._requests[(path, status_code)] += 1
+
+    def record_rejected(self, reason: str) -> None:
+        with self._lock:
+            self._rejected[reason] += 1
+
+    def record_inference_ms(self, model: str, duration_ms: float) -> None:
+        with self._lock:
+            self._inference_ms[model] += max(0.0, float(duration_ms))
+
+    @staticmethod
+    def _esc(val: str) -> str:
+        return val.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "")
+
+    def render_prometheus(self) -> str:
+        with self._lock:
+            reqs = sorted(self._requests.items())
+            rejs = sorted(self._rejected.items())
+            infs = sorted(self._inference_ms.items())
+
+        lines: list[str] = [
+            "# HELP edgevision_requests_total Total HTTP requests handled by path and status.",
+            "# TYPE edgevision_requests_total counter",
+        ]
+        for (path, code), count in reqs:
+            lines.append(f'edgevision_requests_total{{path="{self._esc(path)}",status="{code}"}} {count}')
+
+        lines.extend([
+            "# HELP edgevision_rejected_total Total requests rejected by security or validation checks.",
+            "# TYPE edgevision_rejected_total counter",
+        ])
+        for reason, count in rejs:
+            lines.append(f'edgevision_rejected_total{{reason="{self._esc(reason)}"}} {count}')
+
+        lines.extend([
+            "# HELP edgevision_inference_ms_total Cumulative ONNX Runtime session.run() time in milliseconds.",
+            "# TYPE edgevision_inference_ms_total counter",
+        ])
+        for model, total_ms in infs:
+            lines.append(f'edgevision_inference_ms_total{{model="{self._esc(model)}"}} {total_ms:.3f}')
+
+        return "\n".join(lines) + "\n"
+
+
+def build_ort_session_options(intra_threads: int | None = None) -> ort.SessionOptions:
+    """Create tuned CPU SessionOptions with thread pinning, sequential execution, and arena reuse."""
+    if intra_threads is None:
+        raw = os.environ.get(INTRA_THREADS_ENV_VAR, str(DEFAULT_INTRA_THREADS)).strip()
+        try:
+            threads = max(1, int(raw))
+        except ValueError:
+            threads = DEFAULT_INTRA_THREADS
+    else:
+        if intra_threads < 1:
+            raise ValueError(f"intra_threads must be >= 1, got {intra_threads}")
+        threads = intra_threads
+
+    sess_opts = ort.SessionOptions()
+    sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    sess_opts.intra_op_num_threads = threads
+    sess_opts.inter_op_num_threads = 1
+    sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    sess_opts.enable_mem_pattern = True
+    sess_opts.enable_cpu_mem_arena = True
+    return sess_opts
+
+
+class ONNXVisionEngine:
+    """CPU ONNX Runtime wrapper supporting true dynamic batching and static-batch fallback."""
+
+    def __init__(
+        self,
+        model_path: str | Path,
+        intra_threads: int | None = None,
+    ) -> None:
         path = Path(model_path)
         if not path.is_file():
             raise FileNotFoundError(f"ONNX model file not found: {path}")
 
-        sess_opts = ort.SessionOptions()
-        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        sess_opts = build_ort_session_options(intra_threads=intra_threads)
         self.model_path = path
         self.model_name = path.name
         self.session = ort.InferenceSession(
@@ -180,6 +299,7 @@ class ONNXVisionEngine:
         input_meta = self.session.get_inputs()[0]
         self.input_name = input_meta.name
         self.imgsz = self._infer_input_hw(input_meta.shape)
+        self.supports_dynamic_batch = self._supports_dynamic_batch(input_meta.shape)
         self.providers = list(self.session.get_providers())
         logger.info(
             "Loaded ONNX Runtime session",
@@ -187,6 +307,8 @@ class ONNXVisionEngine:
                 "event": "model_loaded",
                 "model": self.model_name,
                 "imgsz": list(self.imgsz),
+                "dynamic_batch": self.supports_dynamic_batch,
+                "intra_threads": sess_opts.intra_op_num_threads,
                 "providers": self.providers,
             },
         )
@@ -202,6 +324,13 @@ class ONNXVisionEngine:
         ):
             return (shape[2], shape[3])
         return (640, 640)
+
+    @staticmethod
+    def _supports_dynamic_batch(shape: list[Any]) -> bool:
+        if len(shape) != 4:
+            return False
+        batch_dim = shape[0]
+        return not isinstance(batch_dim, int) or batch_dim != 1
 
     def predict_bgr(
         self,
@@ -239,6 +368,125 @@ class ONNXVisionEngine:
             "postprocess_ms": round(postprocess_ms, 3),
             "total_ms": round(total_ms, 3),
         }
+
+    def predict_batch_bgr(
+        self,
+        images_bgr: Sequence[np.ndarray],
+        conf_thres: float = 0.25,
+        iou_thres: float = 0.45,
+    ) -> dict[str, Any]:
+        """Run single-call batched (B, 3, H, W) inference, falling back cleanly for static-batch models."""
+        if not images_bgr:
+            raise ValueError("images_bgr must contain at least one image")
+        t_total = time.perf_counter()
+
+        t_pre = time.perf_counter()
+        batch_tensor, metas = preprocess_batch(images_bgr, imgsz=self.imgsz)
+        preprocess_ms = (time.perf_counter() - t_pre) * 1000.0
+
+        batch_size = len(images_bgr)
+        batched_execution = self.supports_dynamic_batch or batch_size == 1
+
+        t_inf = time.perf_counter()
+        if batched_execution:
+            try:
+                raw_batch = self.session.run(None, {self.input_name: batch_tensor})[0]
+            except Exception as exc:  # noqa: BLE001
+                logger.info("Static-batch fallback triggered (%s)", exc)
+                batched_execution = False
+                slices = [
+                    np.asarray(
+                        self.session.run(None, {self.input_name: batch_tensor[i : i + 1]})[0]
+                    )
+                    for i in range(batch_size)
+                ]
+                raw_batch = np.concatenate(slices, axis=0)
+        else:
+            slices = [
+                np.asarray(self.session.run(None, {self.input_name: batch_tensor[i : i + 1]})[0])
+                for i in range(batch_size)
+            ]
+            raw_batch = np.concatenate(slices, axis=0)
+        inference_ms = (time.perf_counter() - t_inf) * 1000.0
+
+        t_post = time.perf_counter()
+        batch_detections = postprocess_batch_per_class_nms(
+            raw_batch,
+            metas=metas,
+            conf_thres=conf_thres,
+            iou_thres=iou_thres,
+        )
+        postprocess_ms = (time.perf_counter() - t_post) * 1000.0
+        total_ms = (time.perf_counter() - t_total) * 1000.0
+
+        per_item_pre = round(preprocess_ms / batch_size, 3)
+        per_item_inf = round(inference_ms / batch_size, 3)
+        per_item_post = round(postprocess_ms / batch_size, 3)
+        per_item_total = round(total_ms / batch_size, 3)
+
+        items: list[dict[str, Any]] = []
+        for image_bgr, dets in zip(images_bgr, batch_detections, strict=True):
+            items.append({
+                "model": self.model_name,
+                "image_shape": [int(image_bgr.shape[0]), int(image_bgr.shape[1])],
+                "count": len(dets),
+                "detections": [d.to_dict() for d in dets],
+                "preprocess_ms": per_item_pre,
+                "inference_ms": per_item_inf,
+                "postprocess_ms": per_item_post,
+                "total_ms": per_item_total,
+            })
+
+        return {
+            "model": self.model_name,
+            "batch_size": batch_size,
+            "batched_execution": batched_execution,
+            "items": items,
+            "preprocess_ms": round(preprocess_ms, 3),
+            "inference_ms": round(inference_ms, 3),
+            "postprocess_ms": round(postprocess_ms, 3),
+            "total_ms": round(total_ms, 3),
+        }
+
+
+def sanitize_filename(filename: str | None, fallback: str = "upload.bin") -> str:
+    """Strip path traversal components and unsafe/non-printable characters from upload names."""
+    if not filename:
+        return fallback
+    parts = [p for p in re.split(r"[/\\]+", filename.strip()) if p]
+    base = Path(parts[-1]).name if parts else ""
+    cleaned = _SAFE_FILENAME_RE.sub("_", base).strip("._")
+    if not cleaned or cleaned in {".", ".."}:
+        return fallback
+    return cleaned[:128]
+
+
+def _validate_image_magic_bytes(raw_bytes: bytes) -> str:
+    """Verify supported image signatures (JPEG, PNG, WEBP, BMP) before OpenCV decoding."""
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return "webp"
+    if len(raw_bytes) >= 14 and raw_bytes.startswith(b"BM"):
+        return "bmp"
+    raise HTTPException(
+        status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+        detail="Unsupported media type; expected JPEG, PNG, WEBP, or BMP image magic bytes.",
+    )
+
+
+def _normalize_request_id(header_val: str | None) -> str:
+    if header_val:
+        candidate = header_val.strip()
+        try:
+            parsed = uuid.UUID(candidate, version=4)
+            if str(parsed) == candidate.lower():
+                return str(parsed)
+        except ValueError:
+            pass
+    return str(uuid.uuid4())
 
 
 def _resolve_default_model_path() -> Path | None:
@@ -281,8 +529,9 @@ class _EarlyContentLengthGuardMiddleware:
         "/detect/batch": MAX_BATCH_CONTENT_LENGTH,
     }
 
-    def __init__(self, app_inner: Any) -> None:
+    def __init__(self, app_inner: Any, metrics: PrometheusMetrics | None = None) -> None:
         self.app = app_inner
+        self.metrics = metrics
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") == "http" and scope.get("method") == "POST":
@@ -297,6 +546,13 @@ class _EarlyContentLengthGuardMiddleware:
                 try:
                     _check_content_length_header(raw_cl, max_len)
                 except HTTPException as exc:
+                    if self.metrics is not None:
+                        reason = (
+                            "payload_too_large"
+                            if exc.status_code == status.HTTP_413_CONTENT_TOO_LARGE
+                            else "bad_request"
+                        )
+                        self.metrics.record_rejected(reason)
                     body = json.dumps({"detail": exc.detail}).encode("utf-8")
                     await send({
                         "type": "http.response.start",
@@ -311,7 +567,59 @@ class _EarlyContentLengthGuardMiddleware:
         await self.app(scope, receive, send)
 
 
-def _read_bounded_upload(upload: UploadFile, max_bytes: int = MAX_UPLOAD_BYTES) -> bytes:
+class _SecurityAndCorrelationMiddleware:
+    """Inject security headers, UUIDv4 X-Request-ID correlation, and Prometheus request counts."""
+
+    def __init__(self, app_inner: Any, metrics: PrometheusMetrics) -> None:
+        self.app = app_inner
+        self.metrics = metrics
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        incoming_id: str | None = None
+        for k, v in scope.get("headers", ()):
+            if k.lower() == b"x-request-id":
+                incoming_id = v.decode("latin-1")
+                break
+        request_id = _normalize_request_id(incoming_id)
+        path = scope.get("path", "/")
+        token = _REQUEST_ID_CTX.set(request_id)
+
+        async def send_with_headers(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                status_code = int(message.get("status", 500))
+                self.metrics.record_request(path, status_code)
+                headers = [
+                    (k, v)
+                    for k, v in message.get("headers", [])
+                    if k.lower()
+                    not in {
+                        b"x-content-type-options",
+                        b"x-frame-options",
+                        b"cache-control",
+                        b"content-security-policy",
+                        b"x-request-id",
+                    }
+                ]
+                headers.extend(_SECURITY_HEADERS)
+                headers.append((b"x-request-id", request_id.encode("ascii")))
+                message["headers"] = headers
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_headers)
+        finally:
+            _REQUEST_ID_CTX.reset(token)
+
+
+def _read_bounded_upload(
+    upload: UploadFile,
+    max_bytes: int = MAX_UPLOAD_BYTES,
+    metrics: PrometheusMetrics | None = None,
+) -> bytes:
     """Read upload synchronously in chunks and enforce MAX_UPLOAD_BYTES (HTTP 413)."""
     chunks: list[bytes] = []
     total = 0
@@ -322,12 +630,16 @@ def _read_bounded_upload(upload: UploadFile, max_bytes: int = MAX_UPLOAD_BYTES) 
             break
         total += len(chunk)
         if total > max_bytes:
+            if metrics is not None:
+                metrics.record_rejected("payload_too_large")
             raise HTTPException(
                 status_code=status.HTTP_413_CONTENT_TOO_LARGE,
                 detail=f"Upload exceeds maximum allowed size of {max_bytes} bytes.",
             )
         chunks.append(chunk)
     if total == 0:
+        if metrics is not None:
+            metrics.record_rejected("bad_request")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Uploaded file is empty.",
@@ -335,16 +647,30 @@ def _read_bounded_upload(upload: UploadFile, max_bytes: int = MAX_UPLOAD_BYTES) 
     return b"".join(chunks)
 
 
-def _decode_image_bgr(raw_bytes: bytes) -> np.ndarray:
+def _decode_image_bgr(
+    raw_bytes: bytes,
+    metrics: PrometheusMetrics | None = None,
+) -> np.ndarray:
+    try:
+        _validate_image_magic_bytes(raw_bytes)
+    except HTTPException:
+        if metrics is not None:
+            metrics.record_rejected("unsupported_media_type")
+        raise
+
     buf = np.frombuffer(raw_bytes, dtype=np.uint8)
     image_bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
     if image_bgr is None:
+        if metrics is not None:
+            metrics.record_rejected("bad_request")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Uploaded file is not a valid image.",
         )
     h, w = image_bgr.shape[:2]
     if h * w > MAX_IMAGE_PIXELS:
+        if metrics is not None:
+            metrics.record_rejected("payload_too_large")
         raise HTTPException(
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail=f"Image dimensions {w}x{h} exceed maximum allowed {MAX_IMAGE_PIXELS} pixels.",
@@ -354,15 +680,24 @@ def _decode_image_bgr(raw_bytes: bytes) -> np.ndarray:
 
 def create_app(
     model_path: str | Path | None = None,
-    rate_limiter: InMemoryRateLimiter | None = None,
+    rate_limiter: RateLimiter | None = None,
 ) -> FastAPI:
     """Create a configured, thread-safe FastAPI EdgeVision inference application."""
+    disable_docs = os.environ.get(DISABLE_DOCS_ENV_VAR, "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
     application = FastAPI(
         title="EdgeVision-Bench Inference API",
-        version="1.0.0",
+        version="1.1.0",
         description="Hardened synchronous CPU ONNX Runtime object detection service.",
+        docs_url=None if disable_docs else "/docs",
+        redoc_url=None if disable_docs else "/redoc",
+        openapi_url=None if disable_docs else "/openapi.json",
     )
-    limiter = rate_limiter or InMemoryRateLimiter()
+    limiter: RateLimiter = rate_limiter or InMemoryRateLimiter()
+    metrics = PrometheusMetrics()
     engine_lock = threading.Lock()
     state: dict[str, ONNXVisionEngine | None] = {"engine": None}
 
@@ -399,6 +734,7 @@ def create_app(
             x_api_key.encode("utf-8"),
             expected_key.encode("utf-8"),
         ):
+            metrics.record_rejected("auth_failed")
             client_ip = request.client.host if request.client else "unknown"
             logger.warning(
                 "Unauthorized inference request rejected",
@@ -414,6 +750,7 @@ def create_app(
         client_ip = request.client.host if request.client else "unknown"
         allowed, retry_after = limiter.allow(client_ip)
         if not allowed:
+            metrics.record_rejected("rate_limited")
             logger.warning(
                 "Rate limit exceeded",
                 extra={"event": "rate_limited", "client_ip": client_ip, "path": request.url.path},
@@ -444,6 +781,14 @@ def create_app(
             model_loaded=engine is not None,
             model=engine.model_name if engine is not None else None,
             providers=engine.providers if engine is not None else [],
+            dynamic_batch=engine.supports_dynamic_batch if engine is not None else False,
+        )
+
+    @application.get("/metrics", include_in_schema=not disable_docs)
+    def prometheus_metrics() -> PlainTextResponse:
+        return PlainTextResponse(
+            metrics.render_prometheus(),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 
     @application.post(
@@ -463,10 +808,12 @@ def create_app(
     ) -> DetectResponse:
         engine = _get_engine()
         t_req = time.perf_counter()
-        raw_bytes = _read_bounded_upload(file)
-        image_bgr = _decode_image_bgr(raw_bytes)
+        safe_name = sanitize_filename(file.filename, fallback="image.bin")
+        raw_bytes = _read_bounded_upload(file, metrics=metrics)
+        image_bgr = _decode_image_bgr(raw_bytes, metrics=metrics)
         result = engine.predict_bgr(image_bgr, conf_thres=conf_thres, iou_thres=iou_thres)
         result["total_ms"] = round((time.perf_counter() - t_req) * 1000.0, 3)
+        metrics.record_inference_ms(engine.model_name, result["inference_ms"])
 
         client_ip = request.client.host if request.client else "unknown"
         logger.info(
@@ -474,6 +821,7 @@ def create_app(
             extra={
                 "event": "detect",
                 "client_ip": client_ip,
+                "upload_filename": safe_name,
                 "model": result["model"],
                 "detections": result["count"],
                 "preprocess_ms": result["preprocess_ms"],
@@ -500,11 +848,13 @@ def create_app(
         iou_thres: Annotated[float, Query(ge=0.0, le=1.0)] = 0.45,
     ) -> BatchDetectResponse:
         if not files:
+            metrics.record_rejected("bad_request")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="At least one image file is required.",
             )
         if len(files) > MAX_BATCH_SIZE:
+            metrics.record_rejected("bad_request")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Batch size {len(files)} exceeds maximum allowed limit of {MAX_BATCH_SIZE}.",
@@ -512,28 +862,24 @@ def create_app(
 
         engine = _get_engine()
         t_batch = time.perf_counter()
-        results: list[BatchItemResult] = []
-        pre_sum = 0.0
-        inf_sum = 0.0
-        post_sum = 0.0
+        images_bgr: list[np.ndarray] = []
+        safe_names: list[str] = []
 
         for idx, upload in enumerate(files):
-            t_item = time.perf_counter()
-            raw_bytes = _read_bounded_upload(upload)
-            image_bgr = _decode_image_bgr(raw_bytes)
-            pred = engine.predict_bgr(image_bgr, conf_thres=conf_thres, iou_thres=iou_thres)
-            pred["total_ms"] = round((time.perf_counter() - t_item) * 1000.0, 3)
-            pre_sum += pred["preprocess_ms"]
-            inf_sum += pred["inference_ms"]
-            post_sum += pred["postprocess_ms"]
-            results.append(
-                BatchItemResult(
-                    filename=upload.filename or f"image_{idx}",
-                    **pred,
-                )
-            )
+            safe_names.append(sanitize_filename(upload.filename, fallback=f"image_{idx}.bin"))
+            raw_bytes = _read_bounded_upload(upload, metrics=metrics)
+            images_bgr.append(_decode_image_bgr(raw_bytes, metrics=metrics))
 
+        batch_pred = engine.predict_batch_bgr(
+            images_bgr, conf_thres=conf_thres, iou_thres=iou_thres
+        )
+        results = [
+            BatchItemResult(filename=name, **item)
+            for name, item in zip(safe_names, batch_pred["items"], strict=True)
+        ]
         total_ms = round((time.perf_counter() - t_batch) * 1000.0, 3)
+        metrics.record_inference_ms(engine.model_name, batch_pred["inference_ms"])
+
         client_ip = request.client.host if request.client else "unknown"
         logger.info(
             "Batch detection completed",
@@ -542,24 +888,30 @@ def create_app(
                 "client_ip": client_ip,
                 "model": engine.model_name,
                 "batch_size": len(results),
-                "preprocess_ms": round(pre_sum, 3),
-                "inference_ms": round(inf_sum, 3),
-                "postprocess_ms": round(post_sum, 3),
+                "batched_execution": batch_pred["batched_execution"],
+                "upload_filenames": safe_names,
+                "preprocess_ms": batch_pred["preprocess_ms"],
+                "inference_ms": batch_pred["inference_ms"],
+                "postprocess_ms": batch_pred["postprocess_ms"],
                 "total_ms": total_ms,
             },
         )
         return BatchDetectResponse(
             model=engine.model_name,
             batch_size=len(results),
+            batched_execution=batch_pred["batched_execution"],
             results=results,
-            preprocess_ms=round(pre_sum, 3),
-            inference_ms=round(inf_sum, 3),
-            postprocess_ms=round(post_sum, 3),
+            preprocess_ms=batch_pred["preprocess_ms"],
+            inference_ms=batch_pred["inference_ms"],
+            postprocess_ms=batch_pred["postprocess_ms"],
             total_ms=total_ms,
         )
 
-    application.add_middleware(_EarlyContentLengthGuardMiddleware)
+    # Stack middleware: SecurityAndCorrelation is outermost so even 413 early rejections carry headers + X-Request-ID.
+    application.add_middleware(_EarlyContentLengthGuardMiddleware, metrics=metrics)
+    application.add_middleware(_SecurityAndCorrelationMiddleware, metrics=metrics)
     application.state.rate_limiter = limiter
+    application.state.metrics = metrics
     application.state.engine_state = state
     return application
 

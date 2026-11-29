@@ -35,6 +35,12 @@ jobs:
       - name: Run Ruff linter
         run: ruff check src tests benchmarks
 
+      - name: Run Bandit security scan
+        run: bandit -r src
+
+      - name: Audit serving dependencies (pip-audit)
+        run: pip-audit -r requirements.txt
+
       - name: Run Pytest with coverage
         run: pytest --cov=src --cov-report=term-missing
 

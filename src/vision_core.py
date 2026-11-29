@@ -130,6 +130,23 @@ def preprocess(
     return tensor, meta
 
 
+def preprocess_batch(
+    images_bgr: Sequence[np.ndarray],
+    imgsz: int | tuple[int, int] = 640,
+) -> tuple[np.ndarray, list[LetterboxMeta]]:
+    """Preprocess a non-empty sequence of BGR images into a contiguous (B, 3, H, W) tensor."""
+    if not images_bgr:
+        raise ValueError("images_bgr must contain at least one image")
+    tensors: list[np.ndarray] = []
+    metas: list[LetterboxMeta] = []
+    for image_bgr in images_bgr:
+        tensor, meta = preprocess(image_bgr, imgsz=imgsz)
+        tensors.append(tensor)
+        metas.append(meta)
+    batch_tensor = np.ascontiguousarray(np.concatenate(tensors, axis=0), dtype=np.float32)
+    return batch_tensor, metas
+
+
 def _extract_prediction_matrix(raw_output: Any) -> np.ndarray:
     pred = raw_output[0] if isinstance(raw_output, (tuple, list)) else raw_output
     if hasattr(pred, "detach"):
@@ -259,3 +276,37 @@ def postprocess_per_class_nms(
             )
         )
     return detections
+
+
+def postprocess_batch_per_class_nms(
+    raw_output: Any,
+    metas: Sequence[LetterboxMeta | None],
+    conf_thres: float = 0.25,
+    iou_thres: float = 0.45,
+    max_det: int = 300,
+    class_names: Sequence[str] = COCO_CLASSES,
+    multi_label: bool = True,
+) -> list[list[Detection]]:
+    """Decode batched (B, 4+nc, anchors) YOLOv8 predictions with per-class NMS per image."""
+    pred = raw_output[0] if isinstance(raw_output, (tuple, list)) else raw_output
+    if hasattr(pred, "detach"):
+        pred = pred.detach().cpu().numpy()
+    arr = np.asarray(pred, dtype=np.float32)
+    if arr.ndim != 3:
+        raise ValueError(f"Expected batched 3D output (B, 4+nc, anchors), got {arr.shape}")
+    if arr.shape[0] != len(metas):
+        raise ValueError(
+            f"Batch output size {arr.shape[0]} does not match metadata length {len(metas)}"
+        )
+    return [
+        postprocess_per_class_nms(
+            arr[i],
+            meta=metas[i],
+            conf_thres=conf_thres,
+            iou_thres=iou_thres,
+            max_det=max_det,
+            class_names=class_names,
+            multi_label=multi_label,
+        )
+        for i in range(arr.shape[0])
+    ]
