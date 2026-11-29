@@ -1,0 +1,339 @@
+"""Dynamic YOLOv8 ONNX Opset-17 exporter and Static INT8 QDQ quantizer."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import shutil
+import tempfile
+from collections.abc import Sequence
+from pathlib import Path
+
+import cv2
+import numpy as np
+import onnx
+import onnxruntime as ort
+from onnxruntime.quantization import (
+    CalibrationDataReader,
+    CalibrationMethod,
+    QuantFormat,
+    QuantType,
+    quantize_static,
+)
+from onnxruntime.quantization.shape_inference import quant_pre_process
+
+from src.vision_core import preprocess
+
+logger = logging.getLogger("edgevision.export")
+
+IMAGE_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".webp"})
+MIN_CALIB_IMAGES: int = 32
+DEFAULT_CALIB_DIR: Path = Path("datasets/coco128/images/train2017")
+
+
+def derive_export_paths(
+    weights: str | Path,
+    output_dir: str | Path = "models",
+) -> tuple[Path, Path]:
+    """Derive FP32 and Static INT8 ONNX output paths dynamically from the --weights stem."""
+    stem = Path(weights).stem.strip()
+    if not stem:
+        raise ValueError(f"Cannot derive model stem from weights={weights!r}")
+    out_dir = Path(output_dir)
+    return (
+        out_dir / f"{stem}_fp32.onnx",
+        out_dir / f"{stem}_int8_static.onnx",
+    )
+
+
+def collect_calibration_images(
+    calib_dir: str | Path,
+    max_images: int = 64,
+    min_images: int = MIN_CALIB_IMAGES,
+) -> list[Path]:
+    """Collect and validate real calibration image paths from calib_dir."""
+    directory = Path(calib_dir)
+    if not directory.exists() or not directory.is_dir():
+        raise FileNotFoundError(f"Calibration directory does not exist: {directory}")
+
+    images = sorted(
+        p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+    )
+    if len(images) < min_images:
+        raise ValueError(
+            f"Static INT8 calibration requires at least {min_images} real images, "
+            f"found {len(images)} in {directory}"
+        )
+    return images[: max(max_images, min_images)]
+
+
+def ensure_coco128_calib_dir(calib_dir: str | Path) -> Path:
+    """Resolve calib_dir, downloading coco128 into datasets/coco128 when default path is missing."""
+    target = Path(calib_dir)
+    if target.exists() and any(p.suffix.lower() in IMAGE_EXTENSIONS for p in target.iterdir()):
+        return target
+
+    if target.resolve() != DEFAULT_CALIB_DIR.resolve():
+        raise FileNotFoundError(f"Custom calibration directory not found: {target}")
+
+    try:
+        from ultralytics.data.utils import check_det_dataset
+    except ImportError as exc:
+        raise ImportError(
+            "ultralytics is required to auto-download coco128; install requirements-bench.txt"
+        ) from exc
+
+    info = check_det_dataset("coco128.yaml")
+    downloaded_images = Path(info["train"])
+    downloaded_root = downloaded_images.parent.parent
+    local_root = Path("datasets/coco128")
+    if downloaded_root.resolve() != local_root.resolve() and not target.exists():
+        local_root.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(downloaded_root, local_root, dirs_exist_ok=True)
+    return target if target.exists() else downloaded_images
+
+
+class LetterboxCalibrationDataReader(CalibrationDataReader):
+    """Feeds real images through shared vision_core.preprocess() for Static INT8 calibration."""
+
+    def __init__(
+        self,
+        image_paths: Sequence[Path],
+        input_name: str,
+        imgsz: int = 640,
+        min_images: int = MIN_CALIB_IMAGES,
+    ) -> None:
+        if len(image_paths) < min_images:
+            raise ValueError(
+                f"CalibrationDataReader requires >= {min_images} images, got {len(image_paths)}"
+            )
+        self.image_paths: list[Path] = [Path(p) for p in image_paths]
+        self.input_name = input_name
+        self.imgsz = imgsz
+        self._index = 0
+        self.samples_fed = 0
+
+    def get_next(self) -> dict[str, np.ndarray] | None:
+        while self._index < len(self.image_paths):
+            img_path = self.image_paths[self._index]
+            self._index += 1
+            img_bgr = cv2.imread(str(img_path))
+            if img_bgr is None:
+                logger.warning("Skipping unreadable calibration image: %s", img_path)
+                continue
+            tensor, _ = preprocess(img_bgr, imgsz=self.imgsz)
+            self.samples_fed += 1
+            return {self.input_name: tensor}
+        return None
+
+    def rewind(self) -> None:
+        self._index = 0
+        self.samples_fed = 0
+
+
+def _find_sensitive_head_nodes(model_path: Path) -> list[str]:
+    """Identify post-neck coordinate/score fusion nodes whose mixed [0,640] vs [0,1] scale breaks INT8."""
+    model = onnx.load(str(model_path))
+    non_conv_head_ops = {
+        "Concat", "Split", "Sub", "Add", "Mul", "Div", "Sigmoid", "Softmax", "Reshape", "Transpose"
+    }
+    excluded: list[str] = []
+    for node in model.graph.node:
+        name = node.name or ""
+        if "/dfl/" in name or ("/model.22/" in name and node.op_type in non_conv_head_ops):
+            excluded.append(name)
+    return excluded
+
+
+def export_fp32_onnx(
+    weights: str | Path,
+    fp32_output_path: Path,
+    imgsz: int = 640,
+    opset: int = 17,
+) -> Path:
+    """Export PyTorch YOLO weights to verified Opset-17 FP32 ONNX."""
+    try:
+        from ultralytics import YOLO
+    except ImportError as exc:
+        raise ImportError(
+            "ultralytics and torch are required for ONNX export; install requirements-bench.txt"
+        ) from exc
+
+    fp32_output_path.parent.mkdir(parents=True, exist_ok=True)
+    yolo = YOLO(str(weights))
+    exported = yolo.export(format="onnx", imgsz=imgsz, opset=opset, simplify=False)
+    exported_path = Path(exported)
+    if exported_path.resolve() != fp32_output_path.resolve():
+        shutil.move(str(exported_path), str(fp32_output_path))
+
+    onnx_model = onnx.load(str(fp32_output_path))
+    onnx.checker.check_model(onnx_model)
+    logger.info(
+        "Verified FP32 ONNX graph (%s, opset=%d, %.2f MB)",
+        fp32_output_path,
+        opset,
+        fp32_output_path.stat().st_size / (1024 * 1024),
+    )
+    return fp32_output_path
+
+
+def quantize_fp32_to_int8_static(
+    fp32_model_path: Path,
+    int8_output_path: Path,
+    calib_images: Sequence[Path],
+    imgsz: int = 640,
+    calib_method: CalibrationMethod = CalibrationMethod.MinMax,
+    min_images: int = MIN_CALIB_IMAGES,
+) -> Path:
+    """Preprocess FP32 ONNX graph and run Static INT8 QDQ quantization with real calibration images."""
+    int8_output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        preproc_path = Path(tmpdir) / f"{fp32_model_path.stem}_preproc.onnx"
+        try:
+            quant_pre_process(
+                input_model=str(fp32_model_path),
+                output_model_path=str(preproc_path),
+                skip_symbolic_shape=False,
+            )
+        except (RuntimeError, ValueError, onnx.checker.ValidationError) as exc:
+            # Fallback when YOLOv8 Resize/Split ops trip symbolic shape inference on some ORT builds
+            logger.info("Retrying quant_pre_process with skip_symbolic_shape=True (%s)", exc)
+            quant_pre_process(
+                input_model=str(fp32_model_path),
+                output_model_path=str(preproc_path),
+                skip_symbolic_shape=True,
+            )
+
+        sess = ort.InferenceSession(str(preproc_path), providers=["CPUExecutionProvider"])
+        input_name = sess.get_inputs()[0].name
+        del sess
+
+        reader = LetterboxCalibrationDataReader(
+            image_paths=calib_images,
+            input_name=input_name,
+            imgsz=imgsz,
+            min_images=min_images,
+        )
+        excluded_nodes = _find_sensitive_head_nodes(preproc_path)
+
+        quantize_static(
+            model_input=str(preproc_path),
+            model_output=str(int8_output_path),
+            calibration_data_reader=reader,
+            quant_format=QuantFormat.QDQ,
+            op_types_to_quantize=[
+                "Conv",
+                "MatMul",
+                "Gemm",
+                "MaxPool",
+                "Concat",
+                "Split",
+                "Resize",
+                "Add",
+            ],
+            activation_type=QuantType.QUInt8,
+            weight_type=QuantType.QInt8,
+            per_channel=False,
+            calibrate_method=calib_method,
+            nodes_to_exclude=excluded_nodes,
+            extra_options={"ActivationSymmetric": False, "WeightSymmetric": True},
+        )
+
+        if reader.samples_fed < min_images:
+            raise RuntimeError(
+                f"Calibration fed only {reader.samples_fed} readable images (< {min_images})"
+            )
+
+    onnx.checker.check_model(onnx.load(str(int8_output_path)))
+    logger.info(
+        "Verified Static INT8 QDQ ONNX graph (%s, %d calib images, %.2f MB)",
+        int8_output_path,
+        reader.samples_fed,
+        int8_output_path.stat().st_size / (1024 * 1024),
+    )
+    return int8_output_path
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Export YOLOv8 FP32 ONNX (opset=17) and calibrate Static INT8 QDQ ONNX."
+    )
+    parser.add_argument(
+        "--weights",
+        type=str,
+        default="yolov8n.pt",
+        help="Path or Ultralytics name of YOLO .pt weights (default: yolov8n.pt).",
+    )
+    parser.add_argument(
+        "--calib-dir",
+        type=Path,
+        default=DEFAULT_CALIB_DIR,
+        help="Directory of real calibration images (>=32 images, default: coco128 train2017).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("models"),
+        help="Output directory for <stem>_fp32.onnx and <stem>_int8_static.onnx.",
+    )
+    parser.add_argument("--imgsz", type=int, default=640, help="Square letterbox resolution.")
+    parser.add_argument("--opset", type=int, default=17, help="ONNX opset version (default: 17).")
+    parser.add_argument(
+        "--num-calib",
+        type=int,
+        default=64,
+        help="Number of calibration images to feed (>=32, default: 64).",
+    )
+    parser.add_argument(
+        "--calib-method",
+        choices=("minmax", "entropy"),
+        default="minmax",
+        help="Static calibration range estimator.",
+    )
+    return parser
+
+
+def run_export_pipeline(args: argparse.Namespace) -> tuple[Path, Path]:
+    if args.num_calib < MIN_CALIB_IMAGES:
+        raise ValueError(f"--num-calib must be >= {MIN_CALIB_IMAGES}, got {args.num_calib}")
+
+    fp32_path, int8_path = derive_export_paths(args.weights, args.output_dir)
+    calib_dir = ensure_coco128_calib_dir(args.calib_dir)
+    calib_images = collect_calibration_images(calib_dir, max_images=args.num_calib)
+
+    export_fp32_onnx(
+        weights=args.weights,
+        fp32_output_path=fp32_path,
+        imgsz=args.imgsz,
+        opset=args.opset,
+    )
+    method = (
+        CalibrationMethod.Entropy
+        if args.calib_method == "entropy"
+        else CalibrationMethod.MinMax
+    )
+    quantize_fp32_to_int8_static(
+        fp32_model_path=fp32_path,
+        int8_output_path=int8_path,
+        calib_images=calib_images,
+        imgsz=args.imgsz,
+        calib_method=method,
+    )
+    return fp32_path, int8_path
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    )
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    fp32_path, int8_path = run_export_pipeline(args)
+    logger.info("Export complete -> FP32: %s | INT8: %s", fp32_path, int8_path)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -84,8 +84,8 @@ def preprocess(
 
     target_h, target_w = _normalize_imgsz(imgsz)
     scale = min(target_h / orig_h, target_w / orig_w)
-    new_w = int(round(orig_w * scale))
-    new_h = int(round(orig_h * scale))
+    new_w = round(orig_w * scale)
+    new_h = round(orig_h * scale)
 
     if (orig_w, orig_h) != (new_w, new_h):
         resized = cv2.resize(image_bgr, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
@@ -95,10 +95,10 @@ def preprocess(
     dw = (target_w - new_w) / 2.0
     dh = (target_h - new_h) / 2.0
     # +/- 0.1 avoids banker's rounding off-by-one when total padding is odd
-    top = int(round(dh - 0.1))
-    bottom = int(round(dh + 0.1))
-    left = int(round(dw - 0.1))
-    right = int(round(dw + 0.1))
+    top = round(dh - 0.1)
+    bottom = round(dh + 0.1)
+    left = round(dw - 0.1)
+    right = round(dw + 0.1)
 
     padded = cv2.copyMakeBorder(
         resized, top, bottom, left, right, cv2.BORDER_CONSTANT, value=LETTERBOX_PAD_VALUE
