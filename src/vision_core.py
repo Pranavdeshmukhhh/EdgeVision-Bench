@@ -117,9 +117,12 @@ def preprocess(
     padded = cv2.copyMakeBorder(
         resized, top, bottom, left, right, cv2.BORDER_CONSTANT, value=LETTERBOX_PAD_VALUE
     )
-    rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
-    chw = np.transpose(rgb, (2, 0, 1)).astype(np.float32) * (1.0 / 255.0)
-    tensor = np.ascontiguousarray(chw[np.newaxis, ...], dtype=np.float32)
+    tensor = cv2.dnn.blobFromImage(
+        padded,
+        scalefactor=1.0 / 255.0,
+        swapRB=True,
+        crop=False,
+    )
 
     meta = LetterboxMeta(
         orig_shape=(orig_h, orig_w),

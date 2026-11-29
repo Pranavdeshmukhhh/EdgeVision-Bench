@@ -8,11 +8,13 @@ import json
 import logging
 import os
 import re
+import struct
 import threading
 import time
 import uuid
 from collections import defaultdict, deque
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Protocol, runtime_checkable
@@ -49,11 +51,23 @@ MAX_BATCH_CONTENT_LENGTH: int = MAX_BATCH_SIZE * MAX_UPLOAD_BYTES + 2 * 1024 * 1
 RATE_LIMIT_REQUESTS: int = 60
 RATE_LIMIT_WINDOW_SECONDS: float = 60.0
 DEFAULT_INTRA_THREADS: int = 4
+DEFAULT_MAX_CONCURRENT_INFERENCES: int = 2
 
 API_KEY_ENV_VAR: str = "EDGEVISION_API_KEY"
 MODEL_PATH_ENV_VAR: str = "EDGEVISION_MODEL_PATH"
 INTRA_THREADS_ENV_VAR: str = "EDGEVISION_INTRA_THREADS"
 DISABLE_DOCS_ENV_VAR: str = "EDGEVISION_DISABLE_DOCS"
+MAX_CONCURRENT_INFERENCES_ENV_VAR: str = "EDGEVISION_MAX_CONCURRENT_INFERENCES"
+
+ALLOWED_METRIC_PATHS: frozenset[str] = frozenset({
+    "/health",
+    "/detect",
+    "/detect/batch",
+    "/metrics",
+    "/docs",
+    "/redoc",
+    "/openapi.json",
+})
 
 DEFAULT_MODEL_CANDIDATES: tuple[Path, ...] = (
     Path("models/yolov8n_int8_static.onnx"),
@@ -208,8 +222,9 @@ class PrometheusMetrics:
         self._inference_ms: dict[str, float] = defaultdict(float)
 
     def record_request(self, path: str, status_code: int) -> None:
+        normalized = path if path in ALLOWED_METRIC_PATHS else "__unmatched__"
         with self._lock:
-            self._requests[(path, status_code)] += 1
+            self._requests[(normalized, status_code)] += 1
 
     def record_rejected(self, reason: str) -> None:
         with self._lock:
@@ -276,6 +291,20 @@ def build_ort_session_options(intra_threads: int | None = None) -> ort.SessionOp
     return sess_opts
 
 
+def _resolve_max_concurrent_inferences(override: int | None = None) -> int:
+    if override is not None:
+        if override < 1:
+            raise ValueError(f"max_concurrent_inferences must be >= 1, got {override}")
+        return override
+    raw = os.environ.get(
+        MAX_CONCURRENT_INFERENCES_ENV_VAR, str(DEFAULT_MAX_CONCURRENT_INFERENCES)
+    ).strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_MAX_CONCURRENT_INFERENCES
+
+
 class ONNXVisionEngine:
     """CPU ONNX Runtime wrapper supporting true dynamic batching and static-batch fallback."""
 
@@ -283,6 +312,7 @@ class ONNXVisionEngine:
         self,
         model_path: str | Path,
         intra_threads: int | None = None,
+        max_concurrent_inferences: int | None = None,
     ) -> None:
         path = Path(model_path)
         if not path.is_file():
@@ -291,6 +321,10 @@ class ONNXVisionEngine:
         sess_opts = build_ort_session_options(intra_threads=intra_threads)
         self.model_path = path
         self.model_name = path.name
+        self.max_concurrent_inferences = _resolve_max_concurrent_inferences(
+            max_concurrent_inferences
+        )
+        self._infer_semaphore = threading.Semaphore(self.max_concurrent_inferences)
         self.session = ort.InferenceSession(
             str(path),
             sess_options=sess_opts,
@@ -309,7 +343,28 @@ class ONNXVisionEngine:
                 "imgsz": list(self.imgsz),
                 "dynamic_batch": self.supports_dynamic_batch,
                 "intra_threads": sess_opts.intra_op_num_threads,
+                "max_concurrent_inferences": self.max_concurrent_inferences,
                 "providers": self.providers,
+            },
+        )
+
+    def warmup(self, runs: int = 3) -> None:
+        """Run dummy inference passes to warm ORT CPU arenas and JIT kernels at startup."""
+        if runs < 1:
+            return
+        dummy = np.zeros((1, 3, self.imgsz[0], self.imgsz[1]), dtype=np.float32)
+        t0 = time.perf_counter()
+        with self._infer_semaphore:
+            for _ in range(runs):
+                _ = self.session.run(None, {self.input_name: dummy})
+        warmup_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        logger.info(
+            "Warmed up ONNX Runtime session",
+            extra={
+                "event": "model_warmed_up",
+                "model": self.model_name,
+                "runs": runs,
+                "warmup_ms": warmup_ms,
             },
         )
 
@@ -345,7 +400,8 @@ class ONNXVisionEngine:
         preprocess_ms = (time.perf_counter() - t_pre) * 1000.0
 
         t_inf = time.perf_counter()
-        raw_outputs = self.session.run(None, {self.input_name: tensor})
+        with self._infer_semaphore:
+            raw_outputs = self.session.run(None, {self.input_name: tensor})
         inference_ms = (time.perf_counter() - t_inf) * 1000.0
 
         t_post = time.perf_counter()
@@ -388,12 +444,21 @@ class ONNXVisionEngine:
         batched_execution = self.supports_dynamic_batch or batch_size == 1
 
         t_inf = time.perf_counter()
-        if batched_execution:
-            try:
-                raw_batch = self.session.run(None, {self.input_name: batch_tensor})[0]
-            except Exception as exc:  # noqa: BLE001
-                logger.info("Static-batch fallback triggered (%s)", exc)
-                batched_execution = False
+        with self._infer_semaphore:
+            if batched_execution:
+                try:
+                    raw_batch = self.session.run(None, {self.input_name: batch_tensor})[0]
+                except Exception as exc:  # noqa: BLE001
+                    logger.info("Static-batch fallback triggered (%s)", exc)
+                    batched_execution = False
+                    slices = [
+                        np.asarray(
+                            self.session.run(None, {self.input_name: batch_tensor[i : i + 1]})[0]
+                        )
+                        for i in range(batch_size)
+                    ]
+                    raw_batch = np.concatenate(slices, axis=0)
+            else:
                 slices = [
                     np.asarray(
                         self.session.run(None, {self.input_name: batch_tensor[i : i + 1]})[0]
@@ -401,12 +466,6 @@ class ONNXVisionEngine:
                     for i in range(batch_size)
                 ]
                 raw_batch = np.concatenate(slices, axis=0)
-        else:
-            slices = [
-                np.asarray(self.session.run(None, {self.input_name: batch_tensor[i : i + 1]})[0])
-                for i in range(batch_size)
-            ]
-            raw_batch = np.concatenate(slices, axis=0)
         inference_ms = (time.perf_counter() - t_inf) * 1000.0
 
         t_post = time.perf_counter()
@@ -521,8 +580,12 @@ def _check_content_length_header(raw_header: str | None, max_bytes: int) -> None
         )
 
 
+class _StreamBodyTooLargeError(Exception):
+    """Raised internally when a streamed request body exceeds the configured byte limit."""
+
+
 class _EarlyContentLengthGuardMiddleware:
-    """Reject oversized Content-Length headers at the ASGI layer before multipart spooling."""
+    """Reject oversized Content-Length headers and chunked request streams before buffering."""
 
     _PATH_LIMITS: ClassVar[dict[str, int]] = {
         "/detect": MAX_SINGLE_CONTENT_LENGTH,
@@ -532,6 +595,25 @@ class _EarlyContentLengthGuardMiddleware:
     def __init__(self, app_inner: Any, metrics: PrometheusMetrics | None = None) -> None:
         self.app = app_inner
         self.metrics = metrics
+
+    async def _send_rejection(self, send: Any, status_code: int, detail: str) -> None:
+        if self.metrics is not None:
+            reason = (
+                "payload_too_large"
+                if status_code == status.HTTP_413_CONTENT_TOO_LARGE
+                else "bad_request"
+            )
+            self.metrics.record_rejected(reason)
+        body = json.dumps({"detail": detail}).encode("utf-8")
+        await send({
+            "type": "http.response.start",
+            "status": status_code,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+        })
+        await send({"type": "http.response.body", "body": body})
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") == "http" and scope.get("method") == "POST":
@@ -546,24 +628,48 @@ class _EarlyContentLengthGuardMiddleware:
                 try:
                     _check_content_length_header(raw_cl, max_len)
                 except HTTPException as exc:
-                    if self.metrics is not None:
-                        reason = (
-                            "payload_too_large"
-                            if exc.status_code == status.HTTP_413_CONTENT_TOO_LARGE
-                            else "bad_request"
-                        )
-                        self.metrics.record_rejected(reason)
-                    body = json.dumps({"detail": exc.detail}).encode("utf-8")
-                    await send({
-                        "type": "http.response.start",
-                        "status": exc.status_code,
-                        "headers": [
-                            (b"content-type", b"application/json"),
-                            (b"content-length", str(len(body)).encode("ascii")),
-                        ],
-                    })
-                    await send({"type": "http.response.body", "body": body})
+                    await self._send_rejection(send, exc.status_code, str(exc.detail))
                     return
+
+                received = 0
+                exceeded = False
+                override_sent = False
+                limit_detail = f"Streamed request body exceeds maximum allowed {max_len} bytes."
+
+                async def guarded_receive() -> dict[str, Any]:
+                    nonlocal received, exceeded
+                    message = await receive()
+                    if message.get("type") == "http.request":
+                        received += len(message.get("body", b""))
+                        if received > max_len:
+                            exceeded = True
+                            raise _StreamBodyTooLargeError()
+                    return message
+
+                async def guarded_send(message: dict[str, Any]) -> None:
+                    nonlocal override_sent
+                    if exceeded:
+                        if not override_sent and message.get("type") == "http.response.start":
+                            override_sent = True
+                            await self._send_rejection(
+                                send,
+                                status.HTTP_413_CONTENT_TOO_LARGE,
+                                limit_detail,
+                            )
+                        return
+                    await send(message)
+
+                try:
+                    await self.app(scope, guarded_receive, guarded_send)
+                except _StreamBodyTooLargeError:
+                    if not override_sent:
+                        override_sent = True
+                        await self._send_rejection(
+                            send,
+                            status.HTTP_413_CONTENT_TOO_LARGE,
+                            limit_detail,
+                        )
+                return
         await self.app(scope, receive, send)
 
 
@@ -647,16 +753,105 @@ def _read_bounded_upload(
     return b"".join(chunks)
 
 
+def _inspect_image_dimensions(raw_bytes: bytes, fmt: str) -> tuple[int, int] | None:
+    """Extract (width, height) from raw image headers via stdlib struct before decoding pixels."""
+    n = len(raw_bytes)
+    if fmt == "png":
+        if n >= 24 and raw_bytes[12:16] == b"IHDR":
+            w, h = struct.unpack(">II", raw_bytes[16:24])
+            return (w, h)
+        return None
+    if fmt == "bmp":
+        if n >= 26:
+            dib_size = struct.unpack("<I", raw_bytes[14:18])[0]
+            if dib_size == 12 and n >= 22:
+                w, h = struct.unpack("<HH", raw_bytes[18:22])
+                return (w, h)
+            if dib_size >= 40:
+                w, h = struct.unpack("<ii", raw_bytes[18:26])
+                return (w, abs(h))
+        return None
+    if fmt == "webp":
+        if n < 30:
+            return None
+        chunk = raw_bytes[12:16]
+        if chunk == b"VP8 " and raw_bytes[23:26] == b"\x9d\x01\x2a":
+            w_raw, h_raw = struct.unpack("<HH", raw_bytes[26:30])
+            return (w_raw & 0x3FFF, h_raw & 0x3FFF)
+        if chunk == b"VP8L" and raw_bytes[20] == 0x2F:
+            bits = struct.unpack("<I", raw_bytes[21:25])[0]
+            return ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+        if chunk == b"VP8X":
+            w = int.from_bytes(raw_bytes[24:27], "little") + 1
+            h = int.from_bytes(raw_bytes[27:30], "little") + 1
+            return (w, h)
+        return None
+    if fmt == "jpeg":
+        pos = 2
+        sof_markers = {
+            0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+            0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+        }
+        while pos + 1 < n:
+            if raw_bytes[pos] != 0xFF:
+                pos += 1
+                continue
+            while pos < n and raw_bytes[pos] == 0xFF:
+                pos += 1
+            if pos >= n:
+                break
+            marker = raw_bytes[pos]
+            pos += 1
+            if marker in {0xD8, 0xD9, 0xDA, 0x00}:
+                if marker in {0xD9, 0xDA}:
+                    break
+                continue
+            if (0xD0 <= marker <= 0xD7) or marker == 0x01:
+                continue
+            if pos + 2 > n:
+                break
+            seg_len = struct.unpack(">H", raw_bytes[pos : pos + 2])[0]
+            if seg_len < 2 or pos + seg_len > n:
+                break
+            if marker in sof_markers and pos + 7 <= n:
+                h, w = struct.unpack(">HH", raw_bytes[pos + 3 : pos + 7])
+                return (w, h)
+            pos += seg_len
+        return None
+    return None
+
+
 def _decode_image_bgr(
     raw_bytes: bytes,
     metrics: PrometheusMetrics | None = None,
 ) -> np.ndarray:
     try:
-        _validate_image_magic_bytes(raw_bytes)
+        fmt = _validate_image_magic_bytes(raw_bytes)
     except HTTPException:
         if metrics is not None:
             metrics.record_rejected("unsupported_media_type")
         raise
+
+    dims = _inspect_image_dimensions(raw_bytes, fmt)
+    if dims is not None:
+        hdr_w, hdr_h = dims
+        if hdr_w <= 0 or hdr_h <= 0:
+            if metrics is not None:
+                metrics.record_rejected("bad_request")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Image header declares non-positive dimensions.",
+            )
+        if hdr_w * hdr_h > MAX_IMAGE_PIXELS:
+            if metrics is not None:
+                metrics.record_rejected("payload_too_large")
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=(
+                    f"Image header dimensions {hdr_w}x{hdr_h} exceed maximum allowed "
+                    f"{MAX_IMAGE_PIXELS} pixels."
+                ),
+            )
 
     buf = np.frombuffer(raw_bytes, dtype=np.uint8)
     image_bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
@@ -688,14 +883,6 @@ def create_app(
         "true",
         "yes",
     }
-    application = FastAPI(
-        title="EdgeVision-Bench Inference API",
-        version="1.1.0",
-        description="Hardened synchronous CPU ONNX Runtime object detection service.",
-        docs_url=None if disable_docs else "/docs",
-        redoc_url=None if disable_docs else "/redoc",
-        openapi_url=None if disable_docs else "/openapi.json",
-    )
     limiter: RateLimiter = rate_limiter or InMemoryRateLimiter()
     metrics = PrometheusMetrics()
     engine_lock = threading.Lock()
@@ -713,6 +900,23 @@ def create_app(
                 if candidate is not None and candidate.is_file():
                     state["engine"] = ONNXVisionEngine(candidate)
             return state["engine"]
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        engine = _try_autoload()
+        if engine is not None:
+            engine.warmup(runs=3)
+        yield
+
+    application = FastAPI(
+        title="EdgeVision-Bench Inference API",
+        version="1.2.0",
+        description="Hardened synchronous CPU ONNX Runtime object detection service.",
+        docs_url=None if disable_docs else "/docs",
+        redoc_url=None if disable_docs else "/redoc",
+        openapi_url=None if disable_docs else "/openapi.json",
+        lifespan=lifespan,
+    )
 
     def _get_engine() -> ONNXVisionEngine:
         engine = _try_autoload()
@@ -784,7 +988,11 @@ def create_app(
             dynamic_batch=engine.supports_dynamic_batch if engine is not None else False,
         )
 
-    @application.get("/metrics", include_in_schema=not disable_docs)
+    @application.get(
+        "/metrics",
+        include_in_schema=not disable_docs,
+        dependencies=[Depends(verify_api_key)],
+    )
     def prometheus_metrics() -> PlainTextResponse:
         return PlainTextResponse(
             metrics.render_prometheus(),

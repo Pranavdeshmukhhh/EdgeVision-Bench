@@ -14,13 +14,13 @@
 ## Key Engineering Highlights
 
 * **Strict Dependency Separation:** Production serving (`requirements.txt`) ships only FastAPI, Uvicorn, ONNX Runtime, headless OpenCV, NumPy, and `python-multipart` — zero multi-gigabyte training dependencies inside the container.
-* **True Dynamic Batching & ORT CPU Tuning (`src/export_onnx.py`, `src/app.py`):** Exports Opset-17 graphs with a symbolic batch axis (`["batch", 3, 640, 640]`), stacks `/detect/batch` frames into a single `session.run()` call (with automatic per-image fallback for static-batch graphs), and tunes `ort.SessionOptions()` (`EDGEVISION_INTRA_THREADS=4`, `inter_op_num_threads=1`, `ORT_SEQUENTIAL`, memory pattern + CPU arena reuse).
-* **Apples-to-Apples Vision Core (`src/vision_core.py`):** Shared aspect-preserving `640x640` letterbox preprocessor (`BGR -> RGB`, `float32 / 255.0`, `NCHW`) and **per-class NMS** postprocessor (`cv2.dnn.NMSBoxesBatched`) for single and batched `(B, 4+nc, anchors)` outputs so overlapping detections of distinct classes never suppress each other.
+* **True Dynamic Batching, QDQ/QOperator & ORT CPU Tuning (`src/export_onnx.py`, `src/app.py`):** Exports Opset-17 graphs with a symbolic batch axis (`["batch", 3, 640, 640]`) and `--quant-format {qdq,qoperator}`, stacks `/detect/batch` frames into a single `session.run()` call (with automatic per-image fallback for static-batch graphs), preloads and warms 3 dummy frames at startup (`lifespan`), guards `session.run()` with `EDGEVISION_MAX_CONCURRENT_INFERENCES` (default `2`), and tunes `ort.SessionOptions()` (`EDGEVISION_INTRA_THREADS=4`, `inter_op_num_threads=1`, `ORT_SEQUENTIAL`, memory pattern + CPU arena reuse).
+* **Fused SIMD Vision Core (`src/vision_core.py`):** Shared aspect-preserving `640x640` letterbox preprocessor using fused C++ SIMD `cv2.dnn.blobFromImage(..., swapRB=True, crop=False)` (`3.006 ms/image` on real COCO128) and **per-class NMS** postprocessor (`cv2.dnn.NMSBoxesBatched`) for single and batched `(B, 4+nc, anchors)` outputs so overlapping detections of distinct classes never suppress each other.
 * **Zero-Leakage Disjoint Split (`benchmarks/run_edge_bench.py`):** Enforces `--disjoint-split` (default `True`), reserving strictly the first `64` sorted `coco128` images (`[:64]`) for per-channel Static INT8 calibration and evaluating strictly on the held-out last `64` images (`[64:]`).
-* **Hardened API & Observability (`src/app.py` + `Dockerfile`):**
-  * Plain synchronous `def` routes (`/health`, `/metrics`, `/detect`, `/detect/batch`) executing in Starlette's worker threadpool.
-  * Pre-spool `Content-Length` `HTTP 413` middleware, `10 MiB` per-file cap, `33.5 MP` decompression-bomb guard, magic-byte validation (`JPEG`/`PNG`/`WEBP`/`BMP` -> `HTTP 415` otherwise), filename traversal/control-char sanitization, and `8`-image batch cap.
-  * Constant-time `X-API-Key` auth (`HTTP 401`), pluggable `RateLimiter` `Protocol` (`InMemoryRateLimiter` `60 req/min` -> `HTTP 429`), `EDGEVISION_DISABLE_DOCS=1` OpenAPI/Swagger lock, strict security headers (`nosniff`, `DENY`, `no-store`, `default-src 'none'`), UUIDv4 `X-Request-ID` correlation in headers + JSON logs, and zero-dependency Prometheus `/metrics`.
+* **Fortress API & Observability (`src/app.py` + `Dockerfile`):**
+  * Plain synchronous `def` routes (`/health`, `/metrics`, `/detect`, `/detect/batch`) executing in Starlette's worker threadpool, served in Docker with `--no-server-header --limit-concurrency 32 --timeout-keep-alive 5`.
+  * Dual `Content-Length` + streaming `Transfer-Encoding: chunked` ASGI `HTTP 413` guard (`10 MiB` per-file cap), pre-decode `struct` image header parser rejecting `> 33.5 MP` bombs (`PNG`/`BMP`/`JPEG`/`WEBP`) **before** `cv2.imdecode()`, magic-byte validation (`HTTP 415`), filename traversal/control-char sanitization, and `8`-image batch cap.
+  * Constant-time `X-API-Key` auth (`HTTP 401`) on inference routes **and** `/metrics`, pluggable `RateLimiter` `Protocol` (`InMemoryRateLimiter` `60 req/min` -> `HTTP 429`), `EDGEVISION_DISABLE_DOCS=1` OpenAPI/Swagger lock, strict security headers (`nosniff`, `DENY`, `no-store`, `default-src 'none'`), UUIDv4 `X-Request-ID` correlation in headers + JSON logs, and cardinality-bounded Prometheus `/metrics` (`__unmatched__` path collapsing).
   * Automated CI security gates: `ruff`, `bandit -r src`, `pip-audit -r requirements.txt`, `pytest --cov`, and `docker build`.
 
 ---
@@ -83,18 +83,18 @@ flowchart LR
 
 | Backend | Model Size (MB) | Session RSS Delta (MB) | Pure Inference Mean ± Std (ms) | Median (ms) | P95 (ms) | FPS | Speedup vs PyTorch FP32 | mAP@50 | mAP@50:95 | Precision | Recall |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **PyTorch FP32** | 6.25 | 24.93 | 49.02 ± 8.83 | 46.77 | 64.36 | 20.40 | 1.00x | 0.6096 | 0.4613 | 0.7827 | 0.5042 |
-| **ONNX FP32** | 12.24 | 25.29 | 35.27 ± 8.16 | 33.23 | 46.40 | 28.35 | 1.39x | 0.6096 | 0.4613 | 0.7827 | 0.5042 |
-| **ONNX Static INT8** | **3.48** | **3.88** | **27.52 ± 2.86** | **26.82** | **32.81** | **36.34** | **1.78x** | **0.6049** | **0.4599** | **0.7798** | **0.4945** |
+| **PyTorch FP32** | 6.25 | 24.81 | 52.57 ± 24.24 | 47.21 | 73.61 | 19.02 | 1.00x | 0.6096 | 0.4613 | 0.7827 | 0.5042 |
+| **ONNX FP32** | 12.24 | 24.83 | 33.80 ± 4.16 | 32.99 | 39.09 | 29.59 | 1.56x | 0.6096 | 0.4613 | 0.7827 | 0.5042 |
+| **ONNX Static INT8** | **3.48** | **4.17** | **27.10 ± 3.71** | **26.06** | **35.07** | **36.91** | **1.94x** | **0.6049** | **0.4599** | **0.7798** | **0.4945** |
 
 * **Exact FP32 Parity:** `PyTorch FP32` and `ONNX FP32` match to `0.0000` on held-out `mAP@50` (`0.6096`) and `mAP@50:95` (`0.4613`), with identical `TP/FP/FN` (`202 / 76 / 185` at `conf=0.25, IoU=0.50`).
-* **Tuned Static INT8 Gains:** `ONNX Static INT8` achieves **`36.34 FPS`** (**`1.78x` faster** than PyTorch FP32 and **`1.28x` faster** than ONNX FP32, cutting P95 latency by `-29.29%`), compresses disk size by **`3.52x`** (`12.24 MB -> 3.48 MB`), cuts session RSS delta by **`6.52x`** (`25.29 MB -> 3.88 MB`), and retains accuracy within **`-0.47 pp`** (`mAP@50`) and **`-0.14 pp`** (`mAP@50:95`).
+* **Tuned Static INT8 Gains:** `ONNX Static INT8` achieves **`36.91 FPS`** (**`1.94x` faster** than PyTorch FP32 and **`1.25x` faster** than ONNX FP32, cutting mean latency by `-19.82%`), compresses disk size by **`3.52x`** (`12.24 MB -> 3.48 MB`), cuts session RSS delta by **`5.95x`** (`24.83 MB -> 4.17 MB`), and retains accuracy within **`-0.47 pp`** (`mAP@50`) and **`-0.14 pp`** (`mAP@50:95`).
 
 ### Dynamic Batching, Thread Sweep & Operator Profiler Highlights
 
-* **Dynamic Batching (`ONNX Static INT8`):** `batch=1`: `25.81 ms` (`38.74 FPS`) | `batch=4`: `112.58 ms` (`35.53 FPS`, `28.15 ms/img`) | `batch=8`: `265.42 ms` (`30.14 FPS`, `33.18 ms/img`).
-* **Intra-Op Thread Sweep (`ONNX Static INT8`):** `1` thread: `53.91 ms` (`P95 57.18 ms`, `18.55 FPS`) | `2` threads: `35.17 ms` (`P95 40.38 ms`, `28.43 FPS`) | **`4` threads (optimal)**: **`26.60 ms` (`P95 29.70 ms`, `37.59 FPS`)** | `8` threads: `29.27 ms` (`P95 34.98 ms`, `34.17 FPS`).
-* **Top 5 Slowest ONNX Operators (5-Frame `enable_profiling=True`):** `QLinearConv` (`30.80%`), `DequantizeLinear` (`19.54%`), `Mul` (`8.11%`), `QuantizeLinear` (`7.96%`), `Softmax` (`7.70%`).
+* **Dynamic Batching (`ONNX Static INT8`):** `batch=1`: `26.40 ms` (`37.87 FPS`) | `batch=4`: `114.08 ms` (`35.06 FPS`, `28.52 ms/img`) | `batch=8`: `267.11 ms` (`29.95 FPS`, `33.39 ms/img`).
+* **Intra-Op Thread Sweep (`ONNX Static INT8`):** `1` thread: `60.09 ms` (`P95 70.01 ms`, `16.64 FPS`) | `2` threads: `33.89 ms` (`P95 35.89 ms`, `29.50 FPS`) | **`4` threads (optimal)**: **`26.17 ms` (`P95 28.33 ms`, `38.21 FPS`)** | `8` threads: `26.63 ms` (`P95 32.35 ms`, `37.56 FPS`).
+* **Top 5 Slowest ONNX Operators (5-Frame `enable_profiling=True`):** `QLinearConv` (`30.55%`), `DequantizeLinear` (`20.07%`), `Mul` (`8.15%`), `Softmax` (`8.00%`), `QuantizeLinear` (`7.88%`).
 * Full benchmark report, JSON telemetry, and repository bug audit: [`benchmarks/results.md`](benchmarks/results.md), [`benchmarks/results.json`](benchmarks/results.json), [`benchmarks/pareto_chart.svg`](benchmarks/pareto_chart.svg), and [`AUDIT.md`](AUDIT.md).
 
 ---
@@ -138,6 +138,7 @@ python -m src.export_onnx --weights yolov8n.pt --calib-dir datasets/coco128/imag
 export EDGEVISION_API_KEY="replace-with-strong-secret"
 export EDGEVISION_MODEL_PATH="models/yolov8n_int8_static.onnx"
 export EDGEVISION_INTRA_THREADS="4"
+export EDGEVISION_MAX_CONCURRENT_INFERENCES="2"
 export EDGEVISION_DISABLE_DOCS="1"  # Disable /docs, /redoc, /openapi.json in production
 
 uvicorn src.app:app --host 127.0.0.1 --port 8000
@@ -146,9 +147,9 @@ uvicorn src.app:app --host 127.0.0.1 --port 8000
 Query endpoints:
 
 ```bash
-# Health check & Prometheus text metrics
+# Health check & authenticated Prometheus text metrics
 curl http://127.0.0.1:8000/health
-curl http://127.0.0.1:8000/metrics
+curl -H "X-API-Key: replace-with-strong-secret" http://127.0.0.1:8000/metrics
 
 # Single-image inference (validates JPEG/PNG/WEBP/BMP magic bytes; returns X-Request-ID & stage timings)
 curl -X POST "http://127.0.0.1:8000/detect?conf_thres=0.25&iou_thres=0.45" \

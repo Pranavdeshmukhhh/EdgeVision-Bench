@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import struct
 import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -14,6 +15,7 @@ import onnx
 import pytest
 from fastapi.testclient import TestClient
 from onnx import TensorProto, helper
+from onnxruntime.quantization import QuantFormat
 
 from benchmarks.run_edge_bench import (
     get_process_rss_mb,
@@ -31,6 +33,7 @@ from src.app import (
     INTRA_THREADS_ENV_VAR,
     MAX_BATCH_CONTENT_LENGTH,
     MAX_BATCH_SIZE,
+    MAX_CONCURRENT_INFERENCES_ENV_VAR,
     MAX_IMAGE_PIXELS,
     MAX_SINGLE_CONTENT_LENGTH,
     MAX_UPLOAD_BYTES,
@@ -38,6 +41,8 @@ from src.app import (
     InMemoryRateLimiter,
     ONNXVisionEngine,
     RateLimiter,
+    _EarlyContentLengthGuardMiddleware,
+    _inspect_image_dimensions,
     build_ort_session_options,
     create_app,
     sanitize_filename,
@@ -928,3 +933,154 @@ def test_dynamic_batch_single_call_and_static_fallback(
     assert r_static.status_code == 200
     assert r_static.json()["batched_execution"] is False
     assert r_static.json()["batch_size"] == 3
+
+
+def test_blob_from_image_preprocess_parity(rng: np.random.Generator) -> None:
+    """Verify fused cv2.dnn.blobFromImage matches reference RGB/transpose/float32 within 1e-6."""
+    img = rng.integers(0, 256, size=(335, 500, 3), dtype=np.uint8)
+    tensor, meta = preprocess(img, imgsz=640)
+
+    # Reconstruct reference padded frame using identical letterbox geometry
+    s = meta.scale
+    new_w, new_h = round(500 * s), round(335 * s)
+    resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+    pad_l, pad_t = meta.pad
+    pad_r = 640 - new_w - pad_l
+    pad_b = 640 - new_h - pad_t
+    padded = cv2.copyMakeBorder(
+        resized, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_CONSTANT, value=(114, 114, 114)
+    )
+    rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
+    ref = np.ascontiguousarray(
+        (np.transpose(rgb, (2, 0, 1)).astype(np.float32) * (1.0 / 255.0))[np.newaxis, ...],
+        dtype=np.float32,
+    )
+    assert tensor.shape == (1, 3, 640, 640)
+    assert tensor.dtype == np.float32
+    assert float(np.max(np.abs(tensor - ref))) <= 1e-6
+
+
+def test_chunked_body_413_abort(
+    deterministic_onnx_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Streamed Transfer-Encoding: chunked payloads without Content-Length abort with HTTP 413."""
+    monkeypatch.setitem(_EarlyContentLengthGuardMiddleware._PATH_LIMITS, "/detect", 256)
+    app = create_app(model_path=deterministic_onnx_path)
+    client = TestClient(app, raise_server_exceptions=False)
+
+    def _chunk_stream():
+        for _ in range(6):
+            yield b"A" * 100  # 600 bytes > 256 limit, chunked (no Content-Length)
+
+    resp = client.post(
+        "/detect",
+        content=_chunk_stream(),
+        headers={"Content-Type": "multipart/form-data; boundary=chunkedboundary"},
+    )
+    assert resp.status_code == 413
+    assert resp.headers["x-content-type-options"] == "nosniff"
+    assert uuid.UUID(resp.headers["x-request-id"], version=4)
+    assert 'reason="payload_too_large"' in client.get("/metrics").text
+
+
+def test_predecode_header_bomb_413_and_dimension_parsers(
+    deterministic_onnx_path: Path,
+    rng: np.random.Generator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fake <100-byte PNG IHDR declaring 50000x50000 must return 413 BEFORE cv2.imdecode() runs."""
+    # 1. Verify header dimension parser on real PNG, BMP, JPEG, WEBP (lossy + lossless)
+    img = rng.integers(0, 256, size=(123, 234, 3), dtype=np.uint8)
+    for ext, fmt, params in (
+        (".png", "png", []),
+        (".bmp", "bmp", []),
+        (".jpg", "jpeg", []),
+        (".webp", "webp", [cv2.IMWRITE_WEBP_QUALITY, 80]),
+        (".webp", "webp", [cv2.IMWRITE_WEBP_QUALITY, 101]),
+    ):
+        ok, buf = cv2.imencode(ext, img, params)
+        assert ok
+        assert _inspect_image_dimensions(buf.tobytes(), fmt) == (234, 123)
+
+    # 2. Craft 33-byte fake PNG claiming 50000 x 50000 (2.5 billion pixels >> MAX_IMAGE_PIXELS)
+    fake_ihdr = (
+        b"\x89PNG\r\n\x1a\n"
+        + struct.pack(">I", 13)
+        + b"IHDR"
+        + struct.pack(">IIBBBBB", 50_000, 50_000, 8, 2, 0, 0, 0)
+        + b"\x00\x00\x00\x00"
+    )
+    assert len(fake_ihdr) < 100
+
+    def _forbid_imdecode(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("cv2.imdecode must NOT be called on oversized header bomb")
+
+    monkeypatch.setattr("src.app.cv2.imdecode", _forbid_imdecode)
+    app = create_app(model_path=deterministic_onnx_path)
+    client = TestClient(app)
+
+    resp = client.post("/detect", files={"file": ("bomb.png", fake_ihdr, "image/png")})
+    assert resp.status_code == 413
+    assert "50000x50000" in resp.json()["detail"]
+
+
+def test_prometheus_cardinality_capping_and_metrics_auth(
+    deterministic_onnx_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unknown 404 paths map to __unmatched__ and /metrics enforces X-API-Key when configured."""
+    app = create_app(model_path=deterministic_onnx_path)
+    client = TestClient(app)
+
+    for probe in ("/probe-a", "/wp-admin", "/scan-999"):
+        assert client.get(probe).status_code == 404
+
+    monkeypatch.setenv(API_KEY_ENV_VAR, "metrics-secret")
+    assert client.get("/metrics").status_code == 401
+    assert client.get("/metrics", headers={"X-API-Key": "wrong"}).status_code == 401
+
+    m_resp = client.get("/metrics", headers={"X-API-Key": "metrics-secret"})
+    assert m_resp.status_code == 200
+    body = m_resp.text
+    assert 'edgevision_requests_total{path="__unmatched__",status="404"} 3' in body
+    for probe in ("/probe-a", "/wp-admin", "/scan-999"):
+        assert probe not in body
+
+
+def test_lifespan_warmup_semaphore_and_qoperator_export(
+    tmp_path: Path,
+    deterministic_onnx_path: Path,
+    rng: np.random.Generator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify startup lifespan warmup, concurrency semaphore config, and --quant-format qoperator."""
+    monkeypatch.setenv(MAX_CONCURRENT_INFERENCES_ENV_VAR, "3")
+    app = create_app(model_path=deterministic_onnx_path)
+    with TestClient(app) as client:
+        assert client.get("/health").json()["model_loaded"] is True
+        engine = app.state.engine_state["engine"]
+        assert engine is not None and engine.max_concurrent_inferences == 3
+
+    args = build_arg_parser().parse_args(["--quant-format", "qoperator"])
+    assert args.quant_format == "qoperator"
+
+    calib_dir = tmp_path / "qop_calib"
+    calib_dir.mkdir()
+    for i in range(32):
+        cv2.imwrite(
+            str(calib_dir / f"q_{i:02d}.jpg"),
+            rng.integers(0, 256, size=(32, 32, 3), dtype=np.uint8),
+        )
+    fp32_conv = _build_quantizable_conv_onnx(tmp_path / "conv_fp32.onnx", imgsz=32)
+    qop_out = tmp_path / "conv_qop_int8.onnx"
+    quantize_fp32_to_int8_static(
+        fp32_conv,
+        qop_out,
+        collect_calibration_images(calib_dir, max_images=32),
+        imgsz=32,
+        min_images=32,
+        quant_format=QuantFormat.QOperator,
+    )
+    info = verify_onnx_int8_graph(qop_out)
+    assert info["qlinear_nodes"] >= 1 and info["int8_uint8_initializers"] >= 1

@@ -227,8 +227,9 @@ def quantize_fp32_to_int8_static(
     calib_method: CalibrationMethod = CalibrationMethod.MinMax,
     min_images: int = MIN_CALIB_IMAGES,
     per_channel: bool = True,
+    quant_format: QuantFormat = QuantFormat.QDQ,
 ) -> Path:
-    """Preprocess FP32 ONNX graph and run Static INT8 QDQ quantization with real calibration images."""
+    """Preprocess FP32 ONNX graph and run Static INT8 quantization with real calibration images."""
     int8_output_path.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -264,7 +265,7 @@ def quantize_fp32_to_int8_static(
             model_input=str(preproc_path),
             model_output=str(int8_output_path),
             calibration_data_reader=reader,
-            quant_format=QuantFormat.QDQ,
+            quant_format=quant_format,
             op_types_to_quantize=[
                 "Conv",
                 "MatMul",
@@ -290,7 +291,8 @@ def quantize_fp32_to_int8_static(
 
     onnx.checker.check_model(onnx.load(str(int8_output_path)))
     logger.info(
-        "Verified Static INT8 QDQ ONNX graph (%s, %d calib images, %.2f MB)",
+        "Verified Static INT8 %s ONNX graph (%s, %d calib images, %.2f MB)",
+        quant_format.name,
         int8_output_path,
         reader.samples_fed,
         int8_output_path.stat().st_size / (1024 * 1024),
@@ -346,6 +348,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=True,
         help="Export ONNX graph with dynamic batch axis 0 (default: True).",
     )
+    parser.add_argument(
+        "--quant-format",
+        choices=("qdq", "qoperator"),
+        default="qdq",
+        help="ONNX Runtime static quantization format: qdq (default) or fused qoperator.",
+    )
     return parser
 
 
@@ -370,6 +378,11 @@ def run_export_pipeline(args: argparse.Namespace) -> tuple[Path, Path]:
         else CalibrationMethod.MinMax
     )
     per_channel = getattr(args, "per_channel", True)
+    qfmt = (
+        QuantFormat.QOperator
+        if getattr(args, "quant_format", "qdq") == "qoperator"
+        else QuantFormat.QDQ
+    )
     quantize_fp32_to_int8_static(
         fp32_model_path=fp32_path,
         int8_output_path=int8_path,
@@ -377,6 +390,7 @@ def run_export_pipeline(args: argparse.Namespace) -> tuple[Path, Path]:
         imgsz=args.imgsz,
         calib_method=method,
         per_channel=per_channel,
+        quant_format=qfmt,
     )
     return fp32_path, int8_path
 
