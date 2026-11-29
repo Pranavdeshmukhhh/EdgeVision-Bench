@@ -206,8 +206,8 @@ def quantize_fp32_to_int8_static(
                 output_model_path=str(preproc_path),
                 skip_symbolic_shape=False,
             )
-        except (RuntimeError, ValueError, onnx.checker.ValidationError) as exc:
-            # Fallback when YOLOv8 Resize/Split ops trip symbolic shape inference on some ORT builds
+        except (ImportError, RuntimeError, ValueError, onnx.checker.ValidationError) as exc:
+            # Fallback when sympy is absent or Resize/Split ops trip symbolic shape inference
             logger.info("Retrying quant_pre_process with skip_symbolic_shape=True (%s)", exc)
             quant_pre_process(
                 input_model=str(fp32_model_path),
