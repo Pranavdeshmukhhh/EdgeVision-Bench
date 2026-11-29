@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -25,6 +26,14 @@ COCO_CLASSES: tuple[str, ...] = (
     "remote", "keyboard", "cell phone", "microwave", "oven", "toaster", "sink",
     "refrigerator", "book", "clock", "vase", "scissors", "teddy bear",
     "hair drier", "toothbrush",
+)
+
+COCO80_TO_COCO91: tuple[int, ...] = (
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+    22, 23, 24, 25, 27, 28, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42,
+    43, 44, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
+    62, 63, 64, 65, 67, 70, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 84,
+    85, 86, 87, 88, 89, 90,
 )
 
 
@@ -57,11 +66,16 @@ class Detection:
 
 
 def _normalize_imgsz(imgsz: int | tuple[int, int]) -> tuple[int, int]:
-    if isinstance(imgsz, int):
+    if isinstance(imgsz, int) and not isinstance(imgsz, bool):
         if imgsz <= 0:
             raise ValueError(f"imgsz must be positive, got {imgsz}")
         return (imgsz, imgsz)
-    if isinstance(imgsz, tuple) and len(imgsz) == 2:
+    if (
+        isinstance(imgsz, tuple)
+        and len(imgsz) == 2
+        and not isinstance(imgsz[0], bool)
+        and not isinstance(imgsz[1], bool)
+    ):
         h, w = int(imgsz[0]), int(imgsz[1])
         if h <= 0 or w <= 0:
             raise ValueError(f"imgsz dimensions must be positive, got {imgsz}")
@@ -84,8 +98,8 @@ def preprocess(
 
     target_h, target_w = _normalize_imgsz(imgsz)
     scale = min(target_h / orig_h, target_w / orig_w)
-    new_w = round(orig_w * scale)
-    new_h = round(orig_h * scale)
+    new_w = max(1, round(orig_w * scale))
+    new_h = max(1, round(orig_h * scale))
 
     if (orig_w, orig_h) != (new_w, new_h):
         resized = cv2.resize(image_bgr, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
@@ -174,12 +188,20 @@ def postprocess_per_class_nms(
         scores = scores[keep_mask]
         cx, cy, w, h = boxes_cxcywh[:, keep_mask]
 
-    valid_wh = (w > 0.0) & (h > 0.0)
-    if not np.any(valid_wh):
+    valid_geom = (
+        np.isfinite(cx)
+        & np.isfinite(cy)
+        & np.isfinite(w)
+        & np.isfinite(h)
+        & np.isfinite(scores)
+        & (w > 0.0)
+        & (h > 0.0)
+    )
+    if not np.any(valid_geom):
         return []
-    cx, cy, w, h = cx[valid_wh], cy[valid_wh], w[valid_wh], h[valid_wh]
-    scores = scores[valid_wh]
-    cls_ids = cls_ids[valid_wh]
+    cx, cy, w, h = cx[valid_geom], cy[valid_geom], w[valid_geom], h[valid_geom]
+    scores = scores[valid_geom]
+    cls_ids = cls_ids[valid_geom]
 
     if scores.size > MAX_NMS_CANDIDATES:
         top_idx = np.argsort(scores)[::-1][:MAX_NMS_CANDIDATES]
@@ -222,6 +244,8 @@ def postprocess_per_class_nms(
     num_names = len(class_names)
     for idx_pos, k in enumerate(kept):
         bx1, by1, bx2, by2 = float(x1[idx_pos]), float(y1[idx_pos]), float(x2[idx_pos]), float(y2[idx_pos])
+        if not (math.isfinite(bx1) and math.isfinite(by1) and math.isfinite(bx2) and math.isfinite(by2)):
+            continue
         if bx2 <= bx1 or by2 <= by1:
             continue
         cid = int(cls_ids[k])

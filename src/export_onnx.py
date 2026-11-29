@@ -36,9 +36,10 @@ def derive_export_paths(
     output_dir: str | Path = "models",
 ) -> tuple[Path, Path]:
     """Derive FP32 and Static INT8 ONNX output paths dynamically from the --weights stem."""
+    name = Path(weights).name.strip()
     stem = Path(weights).stem.strip()
-    if not stem:
-        raise ValueError(f"Cannot derive model stem from weights={weights!r}")
+    if not name or not stem or name in {".", ".."} or stem.startswith("."):
+        raise ValueError(f"Cannot derive valid model stem from weights={weights!r}")
     out_dir = Path(output_dir)
     return (
         out_dir / f"{stem}_fp32.onnx",
@@ -70,8 +71,17 @@ def collect_calibration_images(
 def ensure_coco128_calib_dir(calib_dir: str | Path) -> Path:
     """Resolve calib_dir, downloading coco128 into datasets/coco128 when default path is missing."""
     target = Path(calib_dir)
-    if target.exists() and any(p.suffix.lower() in IMAGE_EXTENSIONS for p in target.iterdir()):
-        return target
+    if target.exists() and not target.is_dir():
+        raise NotADirectoryError(f"Calibration path is not a directory: {target}")
+    if target.is_dir():
+        count = sum(1 for p in target.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+        if count >= MIN_CALIB_IMAGES:
+            return target
+        if target.resolve() != DEFAULT_CALIB_DIR.resolve():
+            raise ValueError(
+                f"Custom calibration directory requires >= {MIN_CALIB_IMAGES} images, "
+                f"found {count} in {target}"
+            )
 
     if target.resolve() != DEFAULT_CALIB_DIR.resolve():
         raise FileNotFoundError(f"Custom calibration directory not found: {target}")

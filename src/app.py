@@ -32,6 +32,7 @@ from pydantic import BaseModel, Field
 from src.vision_core import postprocess_per_class_nms, preprocess
 
 MAX_UPLOAD_BYTES: int = 10 * 1024 * 1024
+MAX_IMAGE_PIXELS: int = 33_554_432
 MAX_BATCH_SIZE: int = 8
 RATE_LIMIT_REQUESTS: int = 60
 RATE_LIMIT_WINDOW_SECONDS: float = 60.0
@@ -280,6 +281,12 @@ def _decode_image_bgr(raw_bytes: bytes) -> np.ndarray:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Uploaded file is not a valid image.",
         )
+    h, w = image_bgr.shape[:2]
+    if h * w > MAX_IMAGE_PIXELS:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Image dimensions {w}x{h} exceed maximum allowed {MAX_IMAGE_PIXELS} pixels.",
+        )
     return image_bgr
 
 
@@ -297,31 +304,27 @@ def create_app(
     engine_lock = threading.Lock()
     state: dict[str, ONNXVisionEngine | None] = {"engine": None}
 
-    initial_path = Path(model_path) if model_path is not None else _resolve_default_model_path()
-    if initial_path is not None:
-        if model_path is not None or initial_path.is_file():
-            state["engine"] = ONNXVisionEngine(initial_path)
-        else:
-            logger.warning(
-                "Configured ONNX model path does not exist at startup",
-                extra={"event": "model_missing", "model_path": str(initial_path)},
-            )
+    if model_path is not None:
+        state["engine"] = ONNXVisionEngine(Path(model_path))
 
-    def _get_engine() -> ONNXVisionEngine:
-        engine = state["engine"]
-        if engine is not None:
-            return engine
+    def _try_autoload() -> ONNXVisionEngine | None:
+        if state["engine"] is not None:
+            return state["engine"]
         with engine_lock:
             if state["engine"] is None:
                 candidate = _resolve_default_model_path()
                 if candidate is not None and candidate.is_file():
                     state["engine"] = ONNXVisionEngine(candidate)
-            if state["engine"] is None:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="No ONNX model is loaded. Export a model or set EDGEVISION_MODEL_PATH.",
-                )
             return state["engine"]
+
+    def _get_engine() -> ONNXVisionEngine:
+        engine = _try_autoload()
+        if engine is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="No ONNX model is loaded. Export a model or set EDGEVISION_MODEL_PATH.",
+            )
+        return engine
 
     def verify_api_key(
         request: Request,
@@ -361,7 +364,7 @@ def create_app(
 
     @application.get("/health", response_model=HealthResponse)
     def health() -> HealthResponse:
-        engine = state["engine"]
+        engine = _try_autoload()
         return HealthResponse(
             status="ok",
             model_loaded=engine is not None,
