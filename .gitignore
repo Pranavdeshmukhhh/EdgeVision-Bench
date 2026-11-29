@@ -1,0 +1,28 @@
+# Model weights & exported graphs
+*.pt
+*.onnx
+*.onnx.data
+models/*.pt
+models/*.onnx
+
+# Datasets & benchmark scratch
+datasets/
+
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Test & linter artifacts
+.coverage
+coverage.xml
+htmlcov/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets & local environment files
+.env
+.env.*
+*.pem
+*.key
