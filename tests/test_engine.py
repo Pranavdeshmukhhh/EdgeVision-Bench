@@ -45,6 +45,7 @@ from src.app import (
     DISABLE_DOCS_ENV_VAR,
     INTRA_THREADS_ENV_VAR,
     MAX_BATCH_CONTENT_LENGTH,
+    MAX_BATCH_IMAGE_PIXELS,
     MAX_BATCH_SIZE,
     MAX_CONCURRENT_INFERENCES_ENV_VAR,
     MAX_IMAGE_PIXELS,
@@ -1486,3 +1487,129 @@ def test_quant_manifest_and_incomplete_calib_dir_recovery(
 
     recovered = ensure_coco128_calib_dir("datasets/coco128/images/train2017")
     assert sum(1 for _ in recovered.glob("*.jpg")) == 34
+
+
+def test_aggregate_batch_pixel_budget_413_before_imdecode(
+    deterministic_onnx_path: Path,
+    rng: np.random.Generator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Aggregate batch pixels exceeding MAX_BATCH_IMAGE_PIXELS return 413 pre-cv2.imdecode."""
+    assert MAX_BATCH_IMAGE_PIXELS == 67_108_864
+    monkeypatch.setattr("src.app.MAX_IMAGE_PIXELS", 5_000)
+    monkeypatch.setattr("src.app.MAX_BATCH_IMAGE_PIXELS", 2_000)
+
+    def _forbid_imdecode(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("cv2.imdecode must NOT be called when batch pixel budget is exceeded")
+
+    monkeypatch.setattr("src.app.cv2.imdecode", _forbid_imdecode)
+    frame = rng.integers(0, 256, size=(40, 40, 3), dtype=np.uint8)  # 1,600 px (< 5,000)
+    png_bytes = _encode_image(frame, ".png")
+
+    app = create_app(model_path=deterministic_onnx_path)
+    client = TestClient(app)
+    resp = client.post(
+        "/detect/batch",
+        files=[("files", (f"img_{i}.png", png_bytes, "image/png")) for i in range(3)],
+    )
+    assert resp.status_code == 413
+    assert "Aggregate batch pixel" in resp.json()["detail"]
+
+
+def test_rate_limiter_hard_max_keys_lru_eviction() -> None:
+    """InMemoryRateLimiter evicts least-recently-used IPs to enforce hard max_keys bound."""
+    with pytest.raises(ValueError):
+        InMemoryRateLimiter(max_requests=5, window_seconds=60.0, max_keys=0)
+
+    limiter = InMemoryRateLimiter(max_requests=5, window_seconds=60.0, max_keys=3)
+    assert limiter.allow("10.0.0.1")[0] is True
+    assert limiter.allow("10.0.0.2")[0] is True
+    assert limiter.allow("10.0.0.3")[0] is True
+    # Touch 10.0.0.1 so 10.0.0.2 becomes least recently used
+    assert limiter.allow("10.0.0.1")[0] is True
+    assert limiter.allow("10.0.0.4")[0] is True
+
+    assert len(limiter._buckets) == 3
+    assert list(limiter._buckets.keys()) == ["10.0.0.3", "10.0.0.1", "10.0.0.4"]
+
+
+def test_static_batch_gt_1_rejected_on_load(tmp_path: Path) -> None:
+    """ONNXVisionEngine must reject models with fixed static batch > 1 on startup load."""
+    static4_path = tmp_path / "static_b4.onnx"
+    ident = helper.make_node("Identity", inputs=["images"], outputs=["output0"])
+    graph = helper.make_graph(
+        nodes=[ident],
+        name="static_batch_4",
+        inputs=[helper.make_tensor_value_info("images", TensorProto.FLOAT, [4, 3, 64, 64])],
+        outputs=[helper.make_tensor_value_info("output0", TensorProto.FLOAT, [4, 3, 64, 64])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
+    onnx.checker.check_model(model)
+    onnx.save(model, str(static4_path))
+
+    with pytest.raises(ValueError, match="Static batch dimension 4 > 1"):
+        ONNXVisionEngine(static4_path)
+
+
+def test_manifest_fp32_sha256_mismatch_samples_fed_and_per_channel_verify(
+    tmp_path: Path,
+    rng: np.random.Generator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Manifest records actual samples_fed, verifies per-channel scales, and catches fp32 mismatch."""
+    calib_dir = tmp_path / "c_partial"
+    calib_dir.mkdir()
+    for i in range(32):
+        cv2.imwrite(
+            str(calib_dir / f"v_{i:02d}.jpg"),
+            rng.integers(0, 256, size=(32, 32, 3), dtype=np.uint8),
+        )
+    # 33rd file is unreadable so samples_fed == 32 while len(calib_images) == 33
+    (calib_dir / "z_corrupt.jpg").write_bytes(b"not-valid-image-bytes")
+
+    out_dir = tmp_path / "c_out"
+
+    def _fake_export_fp32(
+        weights: str | Path,
+        fp32_output_path: Path,
+        imgsz: int = 32,
+        opset: int = 17,
+        dynamic: bool = True,
+    ) -> Path:
+        return _build_quantizable_conv_onnx(fp32_output_path, imgsz=imgsz)
+
+    monkeypatch.setattr("src.export_onnx.export_fp32_onnx", _fake_export_fp32)
+    rc = export_onnx.main([
+        "--weights", "yolov8s.pt",
+        "--calib-dir", str(calib_dir),
+        "--output-dir", str(out_dir),
+        "--imgsz", "32",
+        "--num-calib", "33",
+    ])
+    assert rc == 0
+
+    fp32_path = out_dir / "yolov8s_fp32.onnx"
+    int8_path = out_dir / "yolov8s_int8_static.onnx"
+    manifest = read_quant_manifest(int8_path)
+    assert manifest is not None
+    assert manifest["num_calib"] == 32
+    assert len(manifest["calib_files"]) == 32
+    assert "z_corrupt.jpg" not in manifest["calib_files"]
+
+    info = verify_onnx_int8_graph(int8_path, per_channel=True)
+    assert info["per_channel_conv_scales"] >= 1
+
+    assert (
+        verify_quant_manifest(
+            int8_path, fp32_path=fp32_path, num_calib=32, per_channel=True, quant_format="qdq"
+        )
+        is not None
+    )
+    # Tamper FP32 model file -> fp32_sha256 check must fail
+    fp32_path.write_bytes(b"tampered-fp32-bytes")
+    assert (
+        verify_quant_manifest(
+            int8_path, fp32_path=fp32_path, num_calib=32, per_channel=True, quant_format="qdq"
+        )
+        is None
+    )

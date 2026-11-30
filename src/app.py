@@ -12,7 +12,7 @@ import struct
 import threading
 import time
 import uuid
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -43,11 +43,13 @@ from src.vision_core import (
 
 MAX_UPLOAD_BYTES: int = 10 * 1024 * 1024
 MAX_IMAGE_PIXELS: int = 33_554_432
+MAX_BATCH_IMAGE_PIXELS: int = 67_108_864
 MAX_BATCH_SIZE: int = 8
 MAX_SINGLE_CONTENT_LENGTH: int = MAX_UPLOAD_BYTES + 1024 * 1024
 MAX_BATCH_CONTENT_LENGTH: int = MAX_BATCH_SIZE * MAX_UPLOAD_BYTES + 2 * 1024 * 1024
 RATE_LIMIT_REQUESTS: int = 60
 RATE_LIMIT_WINDOW_SECONDS: float = 60.0
+DEFAULT_RATE_LIMIT_MAX_KEYS: int = 10_000
 DEFAULT_INTRA_THREADS: int = 4
 DEFAULT_MAX_CONCURRENT_INFERENCES: int = 2
 MIN_CONF_THRES: float = 0.05
@@ -195,7 +197,7 @@ class RateLimiter(Protocol):
 
 
 class InMemoryRateLimiter:
-    """Thread-safe sliding-window per-IP rate limiter.
+    """Thread-safe LRU-bounded sliding-window per-IP rate limiter.
 
     shortcut: in-memory deque state is per-process; swap with a Redis RateLimiter for multi-worker deployments.
     """
@@ -204,29 +206,35 @@ class InMemoryRateLimiter:
         self,
         max_requests: int = RATE_LIMIT_REQUESTS,
         window_seconds: float = RATE_LIMIT_WINDOW_SECONDS,
+        max_keys: int = DEFAULT_RATE_LIMIT_MAX_KEYS,
     ) -> None:
-        if max_requests < 1 or window_seconds <= 0.0:
-            raise ValueError("max_requests must be >= 1 and window_seconds > 0")
+        if max_requests < 1 or window_seconds <= 0.0 or max_keys < 1:
+            raise ValueError("max_requests >= 1, window_seconds > 0, and max_keys >= 1 are required")
         self.max_requests = max_requests
         self.window_seconds = window_seconds
+        self.max_keys = max_keys
         self._lock = threading.Lock()
-        self._buckets: dict[str, deque[float]] = defaultdict(deque)
+        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
 
     def allow(self, client_ip: str) -> tuple[bool, float]:
         now = time.monotonic()
         cutoff = now - self.window_seconds
         with self._lock:
-            bucket = self._buckets[client_ip]
+            if client_ip in self._buckets:
+                self._buckets.move_to_end(client_ip)
+                bucket = self._buckets[client_ip]
+            else:
+                while len(self._buckets) >= self.max_keys:
+                    self._buckets.popitem(last=False)
+                bucket = deque()
+                self._buckets[client_ip] = bucket
+
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()
             if len(bucket) >= self.max_requests:
                 retry_after = max(0.0, bucket[0] + self.window_seconds - now)
                 return False, retry_after
             bucket.append(now)
-            if len(self._buckets) > 10_000:
-                stale = [ip for ip, dq in self._buckets.items() if not dq or dq[-1] <= cutoff]
-                for ip in stale:
-                    del self._buckets[ip]
             return True, 0.0
 
 
@@ -336,8 +344,14 @@ def _resolve_max_concurrent_inferences(override: int | None = None) -> int:
         return DEFAULT_MAX_CONCURRENT_INFERENCES
 
 
+_ORT_SHAPE_ERRORS: tuple[type[BaseException], ...] = (
+    ort.capi.onnxruntime_pybind11_state.InvalidArgument,
+    ValueError,
+)
+
+
 class ONNXVisionEngine:
-    """CPU ONNX Runtime wrapper supporting true dynamic batching and static-batch fallback."""
+    """CPU ONNX Runtime wrapper supporting true dynamic batching and static-batch=1 fallback."""
 
     def __init__(
         self,
@@ -362,9 +376,15 @@ class ONNXVisionEngine:
             providers=["CPUExecutionProvider"],
         )
         input_meta = self.session.get_inputs()[0]
+        shape = input_meta.shape
+        if len(shape) == 4 and isinstance(shape[0], int) and shape[0] > 1:
+            raise ValueError(
+                f"Static batch dimension {shape[0]} > 1 is not supported; "
+                "export with batch=1 or a dynamic batch axis."
+            )
         self.input_name = input_meta.name
-        self.imgsz = self._infer_input_hw(input_meta.shape)
-        self.supports_dynamic_batch = self._supports_dynamic_batch(input_meta.shape)
+        self.imgsz = self._infer_input_hw(shape)
+        self.supports_dynamic_batch = self._supports_dynamic_batch(shape)
         self.providers = list(self.session.get_providers())
         self.is_warmed: bool = False
         logger.info(
@@ -486,7 +506,7 @@ class ONNXVisionEngine:
             if batched_execution:
                 try:
                     raw_batch = self.session.run(None, {self.input_name: batch_tensor})[0]
-                except Exception as exc:  # noqa: BLE001
+                except _ORT_SHAPE_ERRORS as exc:
                     logger.info("Static-batch fallback triggered (%s)", exc)
                     batched_execution = False
                     slices = [
@@ -977,10 +997,11 @@ def _inspect_image_dimensions(raw_bytes: bytes, fmt: str) -> tuple[int, int] | N
     return None
 
 
-def _decode_image_bgr(
+def _validate_and_measure_image_header(
     raw_bytes: bytes,
     metrics: PrometheusMetrics | None = None,
-) -> np.ndarray:
+) -> tuple[int, int]:
+    """Validate image magic bytes + header dims and enforce single-frame pixel limit pre-decode."""
     try:
         fmt = _validate_image_magic_bytes(raw_bytes)
     except HTTPException:
@@ -1015,6 +1036,17 @@ def _decode_image_bgr(
                 f"{MAX_IMAGE_PIXELS} pixels."
             ),
         )
+    return hdr_w, hdr_h
+
+
+def _decode_image_bgr(
+    raw_bytes: bytes,
+    metrics: PrometheusMetrics | None = None,
+    *,
+    skip_header_validation: bool = False,
+) -> np.ndarray:
+    if not skip_header_validation:
+        _validate_and_measure_image_header(raw_bytes, metrics=metrics)
 
     buf = np.frombuffer(raw_bytes, dtype=np.uint8)
     image_bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
@@ -1205,13 +1237,32 @@ def create_app(
 
         engine = _get_engine()
         t_batch = time.perf_counter()
-        images_bgr: list[np.ndarray] = []
+        raw_payloads: list[bytes] = []
         safe_names: list[str] = []
+        total_pixels = 0
 
+        # Pass 1: Read uploads, validate headers, and enforce cumulative pixel cap BEFORE decoding.
         for idx, upload in enumerate(files):
             safe_names.append(sanitize_filename(upload.filename, fallback=f"image_{idx}.bin"))
             raw_bytes = _read_bounded_upload(upload, metrics=metrics)
-            images_bgr.append(_decode_image_bgr(raw_bytes, metrics=metrics))
+            hdr_w, hdr_h = _validate_and_measure_image_header(raw_bytes, metrics=metrics)
+            total_pixels += hdr_w * hdr_h
+            if total_pixels > MAX_BATCH_IMAGE_PIXELS:
+                metrics.record_rejected("payload_too_large")
+                raise HTTPException(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    detail=(
+                        f"Aggregate batch pixel count {total_pixels} exceeds maximum allowed "
+                        f"{MAX_BATCH_IMAGE_PIXELS} pixels."
+                    ),
+                )
+            raw_payloads.append(raw_bytes)
+
+        # Pass 2: Decode only after entire batch passes budget checks.
+        images_bgr = [
+            _decode_image_bgr(raw_bytes, metrics=metrics, skip_header_validation=True)
+            for raw_bytes in raw_payloads
+        ]
 
         batch_pred = engine.predict_batch_bgr(
             images_bgr, conf_thres=conf_thres, iou_thres=iou_thres

@@ -1,6 +1,6 @@
 # EdgeVision-Bench — Reproducible COCO128 Benchmark Report
 
-Generated (UTC): `2026-11-30T02:07:32.436958+00:00` | Git Commit: `04610a378710dfe64352ec4f80a2b79c50a4d31d`
+Generated (UTC): `2026-11-30T02:47:51.107340+00:00` | Git Commit: `d2a830fa181db05a722db60d97b8c4415325eabb`
 
 ![EdgeVision-Bench Pareto Chart](pareto_chart.svg)
 
@@ -16,7 +16,7 @@ Generated (UTC): `2026-11-30T02:07:32.436958+00:00` | Git Commit: `04610a378710d
 | **PyTorch** | `2.15.0+cpu` (verified `torch.float32`, `num_threads=4`) |
 | **ONNX Runtime** | `1.26.0` (`CPUExecutionProvider`, `intra_op=4`) |
 | **ONNX / OpenCV / NumPy** | `1.23.2` / `5.1.0` / `2.5.3` |
-| **Peak Benchmark RSS** | `1251.38 MB` |
+| **Peak Benchmark RSS** | `1532.57 MB` |
 
 ---
 
@@ -32,11 +32,11 @@ Generated (UTC): `2026-11-30T02:07:32.436958+00:00` | Git Commit: `04610a378710d
 
 ## 3. Model Information, Provenance & Graph Verification
 
-* **Base Weights:** `yolov8n.pt` (`imgsz=640x640`) | **Git Commit:** `04610a378710dfe64352ec4f80a2b79c50a4d31d`
+* **Base Weights:** `yolov8n.pt` (`imgsz=640x640`) | **Git Commit:** `d2a830fa181db05a722db60d97b8c4415325eabb`
 * **PyTorch FP32 Verification:** Layers fused (`yolo.fuse()`), forced `.float().eval()`, verified `next(model.parameters()).dtype == torch.float32` across every parameter tensor.
 * **ONNX FP32 Verification (`models/yolov8n_fp32.onnx`):** Opset `17`, `407` nodes, `127` `FLOAT` initializers, **`0` quantized ops**, SHA-256 `c7b6ac635af246e630ae931aa64458fab1eed000c94fe68bdc949e418092b3a5`.
-* **ONNX Static INT8 Verification (`models/yolov8n_int8_static.onnx`):** Opset `17`, `839` total QDQ graph nodes (`153` `QuantizeLinear` + `279` `DequantizeLinear`), **`279` INT8/UINT8 quantized initializers**, calibrated over `64` real `coco128` letterboxed images (`per_channel=True`, `disjoint_split=True`), SHA-256 `95afd3b0760a842912e03a5dc39c132592e69c6937893712ee1b344e1a733325`, manifest verified against `.manifest.json`.
-* **Numerical Integrity:** `NaN`/`Inf` check passed on every output tensor (`nan_inf_detected = False`).
+* **ONNX Static INT8 Verification (`models/yolov8n_int8_static.onnx`):** Opset `17`, `839` total QDQ graph nodes (`153` `QuantizeLinear` + `279` `DequantizeLinear`), **`279` INT8/UINT8 quantized initializers** (`63` per-channel Conv weight scale tensors), calibrated over `64` real `coco128` letterboxed images (`per_channel=True`, `disjoint_split=True`), SHA-256 `95afd3b0760a842912e03a5dc39c132592e69c6937893712ee1b344e1a733325`, manifest verified against `.manifest.json`.
+* **Numerical Integrity:** `NaN`/`Inf` check passed on every output tensor (`nan_inf_detected = False`). Raw FP32 tensor parity (`PyTorch FP32` vs `ONNX FP32`): `max_abs_diff = 7.507e-03`, `mean_abs_diff = 1.798e-06`.
 
 ---
 
@@ -49,7 +49,7 @@ Generated (UTC): `2026-11-30T02:07:32.436958+00:00` | Git Commit: `04610a378710d
   - Trial 3: `ONNX FP32 -> PyTorch FP32 -> ONNX Static INT8`
   - Trial 4: `ONNX Static INT8 -> PyTorch FP32 -> ONNX FP32`
   - Trial 5: `PyTorch FP32 -> ONNX Static INT8 -> ONNX FP32`
-* **Pure Inference Timing:** `mean_ms`, `std_ms`, `median_ms`, and `p95_ms` measure pure `model(tensor)` / `session.run()` execution via `time.perf_counter()`. Shared preprocessing averaged `3.016 ms/image`.
+* **Pure Inference Timing:** `mean_ms`, `std_ms`, `median_ms`, and `p95_ms` measure pure `model(tensor)` / `session.run()` execution via `time.perf_counter()`. Shared preprocessing averaged `2.806 ms/image`.
 * **COCO Accuracy Protocol:** Evaluated with Ultralytics' validated 101-point `DetMetrics` + `DetectionValidator.match_predictions` (`conf_thres=0.001`, `iou_thres=0.70`, `max_det=300`, IoU `0.50:0.05:0.95`, COCO ascending `image_id` tie-breaking), plus exact `TP`/`FP`/`FN` counts at the API deployment operating point (`conf_thres=0.25`, `nms_iou=0.45`, GT match `IoU>=0.50`).
 
 ---
@@ -58,21 +58,21 @@ Generated (UTC): `2026-11-30T02:07:32.436958+00:00` | Git Commit: `04610a378710d
 
 | Backend | Size (MB) | Mean ± Std (ms) | Median (ms) | P95 (ms) | FPS | Speedup vs PyTorch FP32 | mAP@50 | mAP@50:95 | Precision | Recall |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **PyTorch FP32** | 6.25 | 56.20 ± 8.87 | 52.84 | 73.89 | 17.79 | 1.00x | 0.6096 | 0.4613 | 0.7827 | 0.5042 |
-| **ONNX FP32** | 12.24 | 34.63 ± 2.76 | 33.85 | 39.83 | 28.88 | 1.62x | 0.6096 | 0.4613 | 0.7827 | 0.5042 |
-| **ONNX Static INT8** | 3.48 | 27.12 ± 2.09 | 26.68 | 31.04 | 36.87 | 2.07x | 0.6049 | 0.4599 | 0.7798 | 0.4945 |
+| **PyTorch FP32** | 6.25 | 52.15 ± 8.33 | 50.80 | 67.21 | 19.18 | 1.00x | 0.6096 | 0.4613 | 0.7827 | 0.5042 |
+| **ONNX FP32** | 12.24 | 32.75 ± 3.08 | 32.13 | 40.17 | 30.53 | 1.59x | 0.6096 | 0.4613 | 0.7827 | 0.5042 |
+| **ONNX Static INT8** | 3.48 | 25.82 ± 2.19 | 25.43 | 29.96 | 38.72 | 2.02x | 0.6049 | 0.4599 | 0.7798 | 0.4945 |
 
-* **ONNX FP32 Trial Means (ms):** `[33.97, 35.7, 35.67, 33.95, 33.85]` (inter-trial std: `0.96 ms`, session RSS delta: `10.29 MB`)
-* **PyTorch FP32 Trial Means (ms):** `[62.1, 55.76, 58.56, 53.6, 50.97]` (inter-trial std: `4.32 ms`, model RSS delta: `9.48 MB`)
-* **FP32 Parity:** PyTorch FP32 and ONNX FP32 match to `0.0000` on `mAP@50` (`0.6096` vs `0.6096`) and `mAP@50:95` (`0.4613` vs `0.4613`).
+* **ONNX FP32 Trial Means (ms):** `[31.33, 33.18, 32.46, 34.14, 32.65]` (inter-trial std: `1.03 ms`, session RSS delta: `24.16 MB`)
+* **PyTorch FP32 Trial Means (ms):** `[48.17, 54.56, 51.0, 51.63, 55.39]` (inter-trial std: `2.91 ms`, model RSS delta: `24.18 MB`)
+* **FP32 Numerical Parity:** PyTorch FP32 and ONNX FP32 match within `max_abs_diff=7.507e-03` (`mean_abs_diff=1.798e-06` across raw prediction tensors), yielding identical `mAP@50` (`0.6096` vs `0.6096`) and `mAP@50:95` (`0.4613` vs `0.4613`).
 
 ---
 
 ## 6. ONNX Static INT8 Results
 
-* **Model Footprint:** `3.48 MB` (`3.52x` smaller than ONNX FP32 `12.24 MB`, `-71.57%` relative size change; session RSS delta `3.24 MB`).
-* **Pure Inference Latency:** `27.12 ± 2.09 ms` (median `26.68 ms`, P95 `31.04 ms`, trial means `[26.73, 28.04, 27.58, 26.2, 27.07]`).
-* **Throughput:** `36.87 FPS` (`2.07x` vs PyTorch FP32, `1.28x` vs ONNX FP32).
+* **Model Footprint:** `3.48 MB` (`3.52x` smaller than ONNX FP32 `12.24 MB`, `-71.57%` relative size change; session RSS delta `4.07 MB`).
+* **Pure Inference Latency:** `25.82 ± 2.19 ms` (median `25.43 ms`, P95 `29.96 ms`, trial means `[24.99, 25.69, 25.93, 25.69, 26.82]`).
+* **Throughput:** `38.72 FPS` (`2.02x` vs PyTorch FP32, `1.27x` vs ONNX FP32).
 * **Detection Accuracy:** `mAP@50 = 0.6049`, `mAP@50:95 = 0.4599`, `Precision = 0.7798`, `Recall = 0.4945`.
 
 ---
@@ -120,38 +120,38 @@ Generated (UTC): `2026-11-30T02:07:32.436958+00:00` | Git Commit: `04610a378710d
 | Metric | PyTorch FP32 | ONNX FP32 | ONNX Static INT8 | INT8 vs ONNX FP32 |
 | :--- | :---: | :---: | :---: | :---: |
 | **Model Size (MB)** | 6.25 | 12.24 | 3.48 | -71.57% (3.52x smaller) |
-| **Mean Latency (ms)** | 56.20 | 34.63 | 27.12 | -21.69% (1.28x) |
-| **Median Latency (ms)** | 52.84 | 33.85 | 26.68 | -21.18% |
-| **P95 Latency (ms)** | 73.89 | 39.83 | 31.04 | -22.07% |
-| **Throughput (FPS)** | 17.79 | 28.88 | 36.87 | +27.67% |
-| **Postprocess NMS Mean (ms)** | 3.810 | 4.577 | 3.742 | Shared `vision_core` |
+| **Mean Latency (ms)** | 52.15 | 32.75 | 25.82 | -21.16% (1.27x) |
+| **Median Latency (ms)** | 50.80 | 32.13 | 25.43 | -20.85% |
+| **P95 Latency (ms)** | 67.21 | 40.17 | 29.96 | -25.42% |
+| **Throughput (FPS)** | 19.18 | 30.53 | 38.72 | +26.83% |
+| **Postprocess NMS Mean (ms)** | 3.346 | 3.343 | 3.738 | Shared `vision_core` |
 
 ### 8.1 Dynamic Batching Throughput (`batch = 1 vs 4 vs 8`, Tuned ORT CPU)
 
 | Batch Size | ONNX FP32 Batch Latency (FPS) | ONNX Static INT8 Batch Latency (FPS) | INT8 Latency / Image |
 | :--- | :---: | :---: | :---: |
-| `batch=1` | 39.02 ms (25.63 FPS) | 27.01 ms (37.02 FPS) | 27.01 ms |
-| `batch=4` | 133.06 ms (30.06 FPS) | 110.71 ms (36.13 FPS) | 27.68 ms |
-| `batch=8` | 273.43 ms (29.26 FPS) | 248.33 ms (32.22 FPS) | 31.04 ms |
+| `batch=1` | 36.73 ms (27.23 FPS) | 29.04 ms (34.43 FPS) | 29.04 ms |
+| `batch=4` | 144.26 ms (27.73 FPS) | 137.97 ms (28.99 FPS) | 34.49 ms |
+| `batch=8` | 289.76 ms (27.61 FPS) | 248.31 ms (32.22 FPS) | 31.04 ms |
 
 ### 8.2 ORT Intra-Op Thread Sweep (`ONNX Static INT8`, `ORT_SEQUENTIAL`, `inter_op=1`, CPU Arena Enabled)
 
 | `intra_op_num_threads` | Mean Latency (ms) | P95 Latency (ms) | Throughput (FPS) |
 | :---: | :---: | :---: | :---: |
-| `1` | 50.86 | 52.63 | 19.66 |
-| `2` | 34.32 | 37.94 | 29.14 |
-| `4` | 25.04 | 26.51 | 39.93 |
-| `8` | 24.20 | 26.85 | 41.32 |
+| `1` | 52.54 | 58.51 | 19.03 |
+| `2` | 34.40 | 38.56 | 29.07 |
+| `4` | 24.87 | 26.51 | 40.21 |
+| `8` | 25.21 | 28.52 | 39.67 |
 
 ### 8.3 Top 5 Slowest ONNX Operators (`ONNX Static INT8`, 5-Frame Profiler Pass)
 
 | Operator (`op_name`) | Total Time (ms) | Mean / Frame (ms) | Share of Node Time | Invocations |
 | :--- | :---: | :---: | :---: | :---: |
-| `QLinearConv` | 56.50 | 9.42 | 29.58% | 378 |
-| `DequantizeLinear` | 41.50 | 6.92 | 21.73% | 744 |
-| `Mul` | 15.73 | 2.62 | 8.23% | 402 |
-| `Softmax` | 14.62 | 2.44 | 7.65% | 6 |
-| `QuantizeLinear` | 14.36 | 2.39 | 7.52% | 414 |
+| `QLinearConv` | 68.81 | 11.47 | 34.49% | 378 |
+| `DequantizeLinear` | 37.41 | 6.24 | 18.75% | 744 |
+| `Softmax` | 15.70 | 2.62 | 7.87% | 6 |
+| `Mul` | 15.46 | 2.58 | 7.75% | 402 |
+| `QuantizeLinear` | 14.91 | 2.48 | 7.47% | 414 |
 
 ---
 
@@ -160,6 +160,6 @@ Generated (UTC): `2026-11-30T02:07:32.436958+00:00` | Git Commit: `04610a378710d
 * **Repository Bug & Security Audit:** See [`AUDIT.md`](../AUDIT.md) for the complete catalog of discovered defects, root causes, and regression-tested fixes.
 * **Validation Gates:** Verified via `ruff check src tests benchmarks`, `pytest --cov=src --cov-report=term-missing`, and `docker build -t edgevision-bench:ci .` in GitHub Actions.
 * **Remaining Limitations:**
-  * **Hybrid CPU Thread Scheduling:** On hybrid Intel Core Ultra CPUs (`18` logical threads across P/E/LP-E cores), `SiLU` activations execute in FP32 between quantized `Conv` blocks, bounding single-stream INT8 vs ONNX FP32 wall-clock gains while still cutting disk size by **`3.52x`** (`12.24 MB -> 3.48 MB`) and accelerating inference vs PyTorch FP32 by **`2.07x`**.
+  * **Hybrid CPU Thread Scheduling:** On hybrid Intel Core Ultra CPUs (`18` logical threads across P/E/LP-E cores), `SiLU` activations execute in FP32 between quantized `Conv` blocks, bounding single-stream INT8 vs ONNX FP32 wall-clock gains while still cutting disk size by **`3.52x`** (`12.24 MB -> 3.48 MB`) and accelerating inference vs PyTorch FP32 by **`2.02x`**.
   * **PTQ Accuracy Delta:** Static INT8 post-training quantization without QAT incurs `-0.47 pp` on `mAP@50` and `-0.14 pp` on `mAP@50:95` on the calibration-disjoint `[64:]` COCO128 `train2017` smoke split.
   * **Per-Process Rate Limiter:** `InMemoryRateLimiter` tracks sliding windows per OS process; multi-worker deployments should back rate limiting with Redis.

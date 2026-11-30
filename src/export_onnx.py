@@ -127,18 +127,20 @@ def write_quant_manifest(
     *,
     fp32_model_path: Path,
     weights: str | Path,
-    calib_images: Sequence[Path],
+    calib_images: Sequence[Path | str],
     per_channel: bool,
     quant_format: QuantFormat,
+    num_calib: int | None = None,
 ) -> Path:
     """Write sidecar provenance manifest alongside an exported Static INT8 ONNX model."""
     manifest_path = derive_manifest_path(int8_output_path)
+    calib_names = [Path(p).name for p in calib_images]
     payload: dict[str, Any] = {
         "model_sha256": compute_file_sha256(int8_output_path),
         "fp32_sha256": compute_file_sha256(fp32_model_path) if fp32_model_path.is_file() else "",
         "weights": str(weights),
-        "num_calib": len(calib_images),
-        "calib_files": [Path(p).name for p in calib_images],
+        "num_calib": int(num_calib) if num_calib is not None else len(calib_names),
+        "calib_files": calib_names,
         "per_channel": bool(per_channel),
         "quant_format": quant_format.name.lower(),
         "ultralytics_version": _get_ultralytics_version(),
@@ -233,6 +235,7 @@ class LetterboxCalibrationDataReader(CalibrationDataReader):
         self.imgsz = imgsz
         self._index = 0
         self.samples_fed = 0
+        self.fed_files: list[str] = []
 
     def get_next(self) -> dict[str, np.ndarray] | None:
         while self._index < len(self.image_paths):
@@ -244,12 +247,14 @@ class LetterboxCalibrationDataReader(CalibrationDataReader):
                 continue
             tensor, _ = preprocess(img_bgr, imgsz=self.imgsz)
             self.samples_fed += 1
+            self.fed_files.append(img_path.name)
             return {self.input_name: tensor}
         return None
 
     def rewind(self) -> None:
         self._index = 0
         self.samples_fed = 0
+        self.fed_files = []
 
 
 def _find_sensitive_head_nodes(model_path: Path) -> list[str]:
@@ -338,6 +343,7 @@ def quantize_fp32_to_int8_static(
     min_images: int = MIN_CALIB_IMAGES,
     per_channel: bool = True,
     quant_format: QuantFormat = QuantFormat.QDQ,
+    stats_out: dict[str, Any] | None = None,
 ) -> Path:
     """Preprocess FP32 ONNX graph and run Static INT8 quantization with real calibration images."""
     int8_output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -398,6 +404,9 @@ def quantize_fp32_to_int8_static(
             raise RuntimeError(
                 f"Calibration fed only {reader.samples_fed} readable images (< {min_images})"
             )
+        if stats_out is not None:
+            stats_out["samples_fed"] = reader.samples_fed
+            stats_out["calib_files"] = list(reader.fed_files)
 
     onnx.checker.check_model(onnx.load(str(int8_output_path)))
     logger.info(
@@ -493,6 +502,7 @@ def run_export_pipeline(args: argparse.Namespace) -> tuple[Path, Path]:
         if getattr(args, "quant_format", "qdq") == "qoperator"
         else QuantFormat.QDQ
     )
+    quant_stats: dict[str, Any] = {}
     quantize_fp32_to_int8_static(
         fp32_model_path=fp32_path,
         int8_output_path=int8_path,
@@ -501,14 +511,18 @@ def run_export_pipeline(args: argparse.Namespace) -> tuple[Path, Path]:
         calib_method=method,
         per_channel=per_channel,
         quant_format=qfmt,
+        stats_out=quant_stats,
     )
+    fed_files = quant_stats.get("calib_files", calib_images)
+    samples_fed = quant_stats.get("samples_fed", len(fed_files))
     write_quant_manifest(
         int8_path,
         fp32_model_path=fp32_path,
         weights=args.weights,
-        calib_images=calib_images,
+        calib_images=fed_files,
         per_channel=per_channel,
         quant_format=qfmt,
+        num_calib=samples_fed,
     )
     return fp32_path, int8_path
 

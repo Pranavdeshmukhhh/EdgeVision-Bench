@@ -136,8 +136,12 @@ def verify_onnx_fp32_graph(model_path: Path) -> dict[str, Any]:
     }
 
 
-def verify_onnx_int8_graph(model_path: Path) -> dict[str, Any]:
-    """Verify ONNX graph contains real QDQ / INT8 quantized operations and 8-bit weight tensors."""
+def verify_onnx_int8_graph(
+    model_path: Path,
+    *,
+    per_channel: bool = False,
+) -> dict[str, Any]:
+    """Verify ONNX graph contains real INT8 ops, 8-bit weights, and per-channel Conv scales."""
     model = onnx.load(str(model_path))
     onnx.checker.check_model(model)
 
@@ -154,6 +158,32 @@ def verify_onnx_int8_graph(model_path: Path) -> dict[str, Any]:
             f"INT8 ONNX graph lacks quantized ops or 8-bit initializers "
             f"(Q={q_nodes}, DQ={dq_nodes}, int8_inits={int8_inits})"
         )
+
+    init_dims = {init.name: list(init.dims) for init in model.graph.initializer}
+    dq_by_output = {
+        n.output[0]: n
+        for n in model.graph.node
+        if n.op_type == "DequantizeLinear" and n.output
+    }
+    conv_qdq_total = 0
+    per_channel_conv_scales = 0
+    for node in model.graph.node:
+        if node.op_type == "Conv" and len(node.input) >= 2:
+            dq_node = dq_by_output.get(node.input[1])
+            if dq_node is not None and len(dq_node.input) >= 2:
+                conv_qdq_total += 1
+                scale_dims = init_dims.get(dq_node.input[1], [])
+                if len(scale_dims) == 1 and scale_dims[0] > 1:
+                    per_channel_conv_scales += 1
+
+    if per_channel and dq_nodes > 0 and (
+        conv_qdq_total == 0 or per_channel_conv_scales != conv_qdq_total
+    ):
+        raise ValueError(
+            f"Expected 1D multi-element per-channel Conv weight scales, got "
+            f"{per_channel_conv_scales}/{conv_qdq_total}"
+        )
+
     return {
         "opset": int(model.opset_import[0].version),
         "total_nodes": len(model.graph.node),
@@ -161,6 +191,7 @@ def verify_onnx_int8_graph(model_path: Path) -> dict[str, Any]:
         "dequantize_linear_nodes": dq_nodes,
         "qlinear_nodes": qlinear_nodes,
         "int8_uint8_initializers": int8_inits,
+        "per_channel_conv_scales": per_channel_conv_scales,
     }
 
 
@@ -170,6 +201,7 @@ def verify_quant_manifest(
     num_calib: int,
     per_channel: bool,
     quant_format: str = "qdq",
+    fp32_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """Validate that an INT8 model's sidecar .manifest.json matches disk SHA-256 and settings."""
     manifest = read_quant_manifest(int8_path)
@@ -178,6 +210,11 @@ def verify_quant_manifest(
     actual_sha = compute_file_sha256(int8_path)
     if manifest.get("model_sha256") != actual_sha:
         return None
+    if fp32_path is not None:
+        if not fp32_path.is_file():
+            return None
+        if manifest.get("fp32_sha256") != compute_file_sha256(fp32_path):
+            return None
     if manifest.get("num_calib") != num_calib:
         return None
     if bool(manifest.get("per_channel")) is not bool(per_channel):
@@ -783,7 +820,11 @@ def run_benchmark(
     images_dir = ensure_coco128_calib_dir(Path("datasets/coco128/images/train2017"))
 
     manifest = verify_quant_manifest(
-        int8_path, num_calib=num_calib, per_channel=per_channel, quant_format="qdq"
+        int8_path,
+        fp32_path=fp32_path,
+        num_calib=num_calib,
+        per_channel=per_channel,
+        quant_format="qdq",
     )
     if not fp32_path.is_file() or not int8_path.is_file() or manifest is None:
         logger.info(
@@ -803,11 +844,15 @@ def run_benchmark(
         )
         run_export_pipeline(export_args)
         manifest = verify_quant_manifest(
-            int8_path, num_calib=num_calib, per_channel=per_channel, quant_format="qdq"
+            int8_path,
+            fp32_path=fp32_path,
+            num_calib=num_calib,
+            per_channel=per_channel,
+            quant_format="qdq",
         )
 
     fp32_graph_info = verify_onnx_fp32_graph(fp32_path)
-    int8_graph_info = verify_onnx_int8_graph(int8_path)
+    int8_graph_info = verify_onnx_int8_graph(int8_path, per_channel=per_channel)
     fp32_sha256 = compute_file_sha256(fp32_path)
     int8_sha256 = compute_file_sha256(int8_path)
     git_commit = get_git_commit()
@@ -894,6 +939,17 @@ def run_benchmark(
     for name, fn in backends.items():
         for i in range(len(tensors)):
             captured_outputs[name].append(_extract_raw_array(fn(i)))
+
+    fp32_diffs = [
+        np.abs(pt_arr - ort_arr)
+        for pt_arr, ort_arr in zip(
+            captured_outputs["PyTorch FP32"], captured_outputs["ONNX FP32"], strict=True
+        )
+    ]
+    fp32_tensor_parity = {
+        "max_abs_diff": float(max(float(d.max()) for d in fp32_diffs)) if fp32_diffs else 0.0,
+        "mean_abs_diff": float(np.mean([float(d.mean()) for d in fp32_diffs])) if fp32_diffs else 0.0,
+    }
 
     trial_orders: list[list[str]] = []
     per_trial_latencies: dict[str, list[list[float]]] = {name: [] for name in backends}
@@ -1049,6 +1105,7 @@ def run_benchmark(
             "pytorch_fp32_dtype": str(next(pt_model.parameters()).dtype),
             "onnx_fp32": fp32_graph_info,
             "onnx_int8_static": int8_graph_info,
+            "fp32_tensor_parity": fp32_tensor_parity,
             "nan_inf_detected": False,
         },
         "backends": summary_by_backend,
@@ -1197,8 +1254,8 @@ Generated (UTC): `{env['timestamp_utc']}` | Git Commit: `{git_commit}`
 * **Base Weights:** `{cfg['weights']}` (`imgsz={cfg['imgsz']}x{cfg['imgsz']}`) | **Git Commit:** `{git_commit}`
 * **PyTorch FP32 Verification:** Layers fused (`yolo.fuse()`), forced `.float().eval()`, verified `next(model.parameters()).dtype == torch.float32` across every parameter tensor.
 * **ONNX FP32 Verification (`{cfg['fp32_path']}`):** Opset `{gv['onnx_fp32']['opset']}`, `{gv['onnx_fp32']['total_nodes']}` nodes, `{gv['onnx_fp32']['fp32_initializers']}` `FLOAT` initializers, **`{gv['onnx_fp32']['quantized_ops']}` quantized ops**, SHA-256 `{fp32_sha}`.
-* **ONNX Static INT8 Verification (`{cfg['int8_path']}`):** Opset `{gv['onnx_int8_static']['opset']}`, `{gv['onnx_int8_static']['total_nodes']}` total QDQ graph nodes (`{gv['onnx_int8_static']['quantize_linear_nodes']}` `QuantizeLinear` + `{gv['onnx_int8_static']['dequantize_linear_nodes']}` `DequantizeLinear`), **`{gv['onnx_int8_static']['int8_uint8_initializers']}` INT8/UINT8 quantized initializers**, calibrated over `{cfg['num_calib']}` real `coco128` letterboxed images (`per_channel={cfg['per_channel']}`, `disjoint_split={cfg['disjoint_split']}`), SHA-256 `{int8_sha}`, manifest verified against `.manifest.json`.
-* **Numerical Integrity:** `NaN`/`Inf` check passed on every output tensor (`nan_inf_detected = {gv['nan_inf_detected']}`).
+* **ONNX Static INT8 Verification (`{cfg['int8_path']}`):** Opset `{gv['onnx_int8_static']['opset']}`, `{gv['onnx_int8_static']['total_nodes']}` total QDQ graph nodes (`{gv['onnx_int8_static']['quantize_linear_nodes']}` `QuantizeLinear` + `{gv['onnx_int8_static']['dequantize_linear_nodes']}` `DequantizeLinear`), **`{gv['onnx_int8_static']['int8_uint8_initializers']}` INT8/UINT8 quantized initializers** (`{gv['onnx_int8_static'].get('per_channel_conv_scales', 0)}` per-channel Conv weight scale tensors), calibrated over `{cfg['num_calib']}` real `coco128` letterboxed images (`per_channel={cfg['per_channel']}`, `disjoint_split={cfg['disjoint_split']}`), SHA-256 `{int8_sha}`, manifest verified against `.manifest.json`.
+* **Numerical Integrity:** `NaN`/`Inf` check passed on every output tensor (`nan_inf_detected = {gv['nan_inf_detected']}`). Raw FP32 tensor parity (`PyTorch FP32` vs `ONNX FP32`): `max_abs_diff = {gv.get('fp32_tensor_parity', {}).get('max_abs_diff', 0.0):.3e}`, `mean_abs_diff = {gv.get('fp32_tensor_parity', {}).get('mean_abs_diff', 0.0):.3e}`.
 
 ---
 
@@ -1222,7 +1279,7 @@ Generated (UTC): `{env['timestamp_utc']}` | Git Commit: `{git_commit}`
 
 * **ONNX FP32 Trial Means (ms):** `{b_fp32['trial_means_ms']}` (inter-trial std: `{b_fp32['trial_mean_std_ms']:.2f} ms`, session RSS delta: `{b_fp32['rss_delta_mb']:.2f} MB`)
 * **PyTorch FP32 Trial Means (ms):** `{b_pt['trial_means_ms']}` (inter-trial std: `{b_pt['trial_mean_std_ms']:.2f} ms`, model RSS delta: `{b_pt['rss_delta_mb']:.2f} MB`)
-* **FP32 Parity:** PyTorch FP32 and ONNX FP32 match to `0.0000` on `mAP@50` (`{b_pt['map50']:.4f}` vs `{b_fp32['map50']:.4f}`) and `mAP@50:95` (`{b_pt['map50_95']:.4f}` vs `{b_fp32['map50_95']:.4f}`).
+* **FP32 Numerical Parity:** PyTorch FP32 and ONNX FP32 match within `max_abs_diff={gv.get('fp32_tensor_parity', {}).get('max_abs_diff', 0.0):.3e}` (`mean_abs_diff={gv.get('fp32_tensor_parity', {}).get('mean_abs_diff', 0.0):.3e}` across raw prediction tensors), yielding identical `mAP@50` (`{b_pt['map50']:.4f}` vs `{b_fp32['map50']:.4f}`) and `mAP@50:95` (`{b_pt['map50_95']:.4f}` vs `{b_fp32['map50_95']:.4f}`).
 
 ---
 

@@ -1,6 +1,6 @@
 {
   "environment": {
-    "timestamp_utc": "2026-11-30T02:07:32.436958+00:00",
+    "timestamp_utc": "2026-11-30T02:47:51.107340+00:00",
     "os": "Windows 11 (10.0.26300)",
     "cpu": "Intel64 Family 6 Model 170 Stepping 4, GenuineIntel",
     "logical_cores": 18,
@@ -10,10 +10,10 @@
     "onnx_version": "1.23.2",
     "opencv_version": "5.1.0",
     "numpy_version": "2.5.3",
-    "peak_rss_mb": 1251.38
+    "peak_rss_mb": 1532.57
   },
   "provenance": {
-    "git_commit": "04610a378710dfe64352ec4f80a2b79c50a4d31d",
+    "git_commit": "d2a830fa181db05a722db60d97b8c4415325eabb",
     "fp32_sha256": "c7b6ac635af246e630ae931aa64458fab1eed000c94fe68bdc949e418092b3a5",
     "int8_sha256": "95afd3b0760a842912e03a5dc39c132592e69c6937893712ee1b344e1a733325",
     "manifest_path": "models/yolov8n_int8_static.manifest.json",
@@ -32,7 +32,7 @@
     "warmup_iterations": 10,
     "trials": 5,
     "seed": 42,
-    "preprocess_mean_ms": 3.016,
+    "preprocess_mean_ms": 2.806,
     "trial_backend_orders": [
       [
         "ONNX Static INT8",
@@ -89,27 +89,32 @@
       "quantize_linear_nodes": 153,
       "dequantize_linear_nodes": 279,
       "qlinear_nodes": 0,
-      "int8_uint8_initializers": 279
+      "int8_uint8_initializers": 279,
+      "per_channel_conv_scales": 63
+    },
+    "fp32_tensor_parity": {
+      "max_abs_diff": 0.00750732421875,
+      "mean_abs_diff": 1.7979349760111063e-06
     },
     "nan_inf_detected": false
   },
   "backends": {
     "PyTorch FP32": {
       "model_size_mb": 6.25,
-      "rss_delta_mb": 9.48,
-      "mean_ms": 56.2,
-      "std_ms": 8.87,
-      "trial_mean_std_ms": 4.32,
-      "median_ms": 52.84,
-      "p95_ms": 73.89,
-      "fps": 17.79,
+      "rss_delta_mb": 24.18,
+      "mean_ms": 52.15,
+      "std_ms": 8.33,
+      "trial_mean_std_ms": 2.91,
+      "median_ms": 50.8,
+      "p95_ms": 67.21,
+      "fps": 19.18,
       "speedup_vs_pytorch_fp32": 1.0,
       "trial_means_ms": [
-        62.1,
-        55.76,
-        58.56,
-        53.6,
-        50.97
+        48.17,
+        54.56,
+        51.0,
+        51.63,
+        55.39
       ],
       "map50": 0.6096,
       "map50_95": 0.4613,
@@ -126,7 +131,7 @@
         "f1_at_op": 0.6254,
         "nms_iou_thres": 0.45
       },
-      "postprocess_mean_ms": 3.81,
+      "postprocess_mean_ms": 3.346,
       "per_class_ap": [
         {
           "class_id": 0,
@@ -588,20 +593,20 @@
     },
     "ONNX FP32": {
       "model_size_mb": 12.24,
-      "rss_delta_mb": 10.29,
-      "mean_ms": 34.63,
-      "std_ms": 2.76,
-      "trial_mean_std_ms": 0.96,
-      "median_ms": 33.85,
-      "p95_ms": 39.83,
-      "fps": 28.88,
-      "speedup_vs_pytorch_fp32": 1.62,
+      "rss_delta_mb": 24.16,
+      "mean_ms": 32.75,
+      "std_ms": 3.08,
+      "trial_mean_std_ms": 1.03,
+      "median_ms": 32.13,
+      "p95_ms": 40.17,
+      "fps": 30.53,
+      "speedup_vs_pytorch_fp32": 1.59,
       "trial_means_ms": [
-        33.97,
-        35.7,
-        35.67,
-        33.95,
-        33.85
+        31.33,
+        33.18,
+        32.46,
+        34.14,
+        32.65
       ],
       "map50": 0.6096,
       "map50_95": 0.4613,
@@ -618,7 +623,7 @@
         "f1_at_op": 0.6254,
         "nms_iou_thres": 0.45
       },
-      "postprocess_mean_ms": 4.577,
+      "postprocess_mean_ms": 3.343,
       "per_class_ap": [
         {
           "class_id": 0,
@@ -1080,20 +1085,20 @@
     },
     "ONNX Static INT8": {
       "model_size_mb": 3.48,
-      "rss_delta_mb": 3.24,
-      "mean_ms": 27.12,
-      "std_ms": 2.09,
-      "trial_mean_std_ms": 0.72,
-      "median_ms": 26.68,
-      "p95_ms": 31.04,
-      "fps": 36.87,
-      "speedup_vs_pytorch_fp32": 2.07,
+      "rss_delta_mb": 4.07,
+      "mean_ms": 25.82,
+      "std_ms": 2.19,
+      "trial_mean_std_ms": 0.66,
+      "median_ms": 25.43,
+      "p95_ms": 29.96,
+      "fps": 38.72,
+      "speedup_vs_pytorch_fp32": 2.02,
       "trial_means_ms": [
-        26.73,
-        28.04,
-        27.58,
-        26.2,
-        27.07
+        24.99,
+        25.69,
+        25.93,
+        25.69,
+        26.82
       ],
       "map50": 0.6049,
       "map50_95": 0.4599,
@@ -1110,7 +1115,7 @@
         "f1_at_op": 0.6128,
         "nms_iou_thres": 0.45
       },
-      "postprocess_mean_ms": 3.742,
+      "postprocess_mean_ms": 3.738,
       "per_class_ap": [
         {
           "class_id": 0,
@@ -1578,8 +1583,8 @@
     "map50_95_rel_pct": -0.3,
     "precision_diff_pp": -0.29,
     "recall_diff_pp": -0.97,
-    "latency_mean_change_pct": -21.69,
-    "speedup_int8_vs_onnx_fp32": 1.28,
+    "latency_mean_change_pct": -21.16,
+    "speedup_int8_vs_onnx_fp32": 1.27,
     "size_reduction_pct": -71.57,
     "compression_ratio": 3.52
   },
@@ -1588,43 +1593,43 @@
       "batch_size": 1,
       "onnx_fp32": {
         "supported": true,
-        "batch_ms": 39.02,
-        "per_image_ms": 39.02,
-        "fps": 25.63
+        "batch_ms": 36.73,
+        "per_image_ms": 36.73,
+        "fps": 27.23
       },
       "onnx_int8": {
         "supported": true,
-        "batch_ms": 27.01,
-        "per_image_ms": 27.01,
-        "fps": 37.02
+        "batch_ms": 29.04,
+        "per_image_ms": 29.04,
+        "fps": 34.43
       }
     },
     {
       "batch_size": 4,
       "onnx_fp32": {
         "supported": true,
-        "batch_ms": 133.06,
-        "per_image_ms": 33.27,
-        "fps": 30.06
+        "batch_ms": 144.26,
+        "per_image_ms": 36.07,
+        "fps": 27.73
       },
       "onnx_int8": {
         "supported": true,
-        "batch_ms": 110.71,
-        "per_image_ms": 27.68,
-        "fps": 36.13
+        "batch_ms": 137.97,
+        "per_image_ms": 34.49,
+        "fps": 28.99
       }
     },
     {
       "batch_size": 8,
       "onnx_fp32": {
         "supported": true,
-        "batch_ms": 273.43,
-        "per_image_ms": 34.18,
-        "fps": 29.26
+        "batch_ms": 289.76,
+        "per_image_ms": 36.22,
+        "fps": 27.61
       },
       "onnx_int8": {
         "supported": true,
-        "batch_ms": 248.33,
+        "batch_ms": 248.31,
         "per_image_ms": 31.04,
         "fps": 32.22
       }
@@ -1633,63 +1638,63 @@
   "thread_sweep": [
     {
       "threads": 1,
-      "mean_ms": 50.86,
-      "p95_ms": 52.63,
-      "fps": 19.66
+      "mean_ms": 52.54,
+      "p95_ms": 58.51,
+      "fps": 19.03
     },
     {
       "threads": 2,
-      "mean_ms": 34.32,
-      "p95_ms": 37.94,
-      "fps": 29.14
+      "mean_ms": 34.4,
+      "p95_ms": 38.56,
+      "fps": 29.07
     },
     {
       "threads": 4,
-      "mean_ms": 25.04,
+      "mean_ms": 24.87,
       "p95_ms": 26.51,
-      "fps": 39.93
+      "fps": 40.21
     },
     {
       "threads": 8,
-      "mean_ms": 24.2,
-      "p95_ms": 26.85,
-      "fps": 41.32
+      "mean_ms": 25.21,
+      "p95_ms": 28.52,
+      "fps": 39.67
     }
   ],
   "operator_profile": [
     {
       "op_name": "QLinearConv",
-      "total_ms": 56.5,
-      "mean_ms_per_frame": 9.42,
-      "share_pct": 29.58,
+      "total_ms": 68.81,
+      "mean_ms_per_frame": 11.47,
+      "share_pct": 34.49,
       "invocations": 378
     },
     {
       "op_name": "DequantizeLinear",
-      "total_ms": 41.5,
-      "mean_ms_per_frame": 6.92,
-      "share_pct": 21.73,
+      "total_ms": 37.41,
+      "mean_ms_per_frame": 6.24,
+      "share_pct": 18.75,
       "invocations": 744
     },
     {
-      "op_name": "Mul",
-      "total_ms": 15.73,
-      "mean_ms_per_frame": 2.62,
-      "share_pct": 8.23,
-      "invocations": 402
-    },
-    {
       "op_name": "Softmax",
-      "total_ms": 14.62,
-      "mean_ms_per_frame": 2.44,
-      "share_pct": 7.65,
+      "total_ms": 15.7,
+      "mean_ms_per_frame": 2.62,
+      "share_pct": 7.87,
       "invocations": 6
     },
     {
+      "op_name": "Mul",
+      "total_ms": 15.46,
+      "mean_ms_per_frame": 2.58,
+      "share_pct": 7.75,
+      "invocations": 402
+    },
+    {
       "op_name": "QuantizeLinear",
-      "total_ms": 14.36,
-      "mean_ms_per_frame": 2.39,
-      "share_pct": 7.52,
+      "total_ms": 14.91,
+      "mean_ms_per_frame": 2.48,
+      "share_pct": 7.47,
       "invocations": 414
     }
   ]
