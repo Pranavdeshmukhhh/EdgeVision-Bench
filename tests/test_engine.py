@@ -7,7 +7,6 @@ import inspect
 import json
 import struct
 import sys
-import threading
 import time
 import types
 import uuid
@@ -1295,33 +1294,30 @@ def test_inference_ms_excludes_semaphore_wait_and_tracks_queue_wait_ms(
     deterministic_onnx_path: Path,
     sample_jpg_bytes: bytes,
 ) -> None:
-    """inference_ms captures only session.run(); semaphore contention goes to queue_wait_ms."""
+    """inference_ms captures only session.run(); semaphore wait is isolated in queue_wait_ms."""
     app = create_app(model_path=deterministic_onnx_path)
     with TestClient(app) as client:
         engine = app.state.engine_state["engine"]
         assert engine is not None
 
-        held = threading.Event()
+        orig_sem = engine._infer_semaphore
 
-        def _occupy_slots() -> None:
-            for _ in range(engine.max_concurrent_inferences):
-                engine._infer_semaphore.acquire()
-            held.set()
-            time.sleep(0.12)
-            for _ in range(engine.max_concurrent_inferences):
-                engine._infer_semaphore.release()
+        class _DelayedAcquireSemaphore:
+            def __enter__(self) -> bool:
+                acquired = orig_sem.__enter__()
+                time.sleep(0.08)
+                return acquired
 
-        blocker = threading.Thread(target=_occupy_slots, daemon=True)
-        blocker.start()
-        assert held.wait(timeout=2.0)
+            def __exit__(self, *args: object) -> None:
+                orig_sem.__exit__(*args)
 
+        engine._infer_semaphore = _DelayedAcquireSemaphore()  # type: ignore[assignment]
         resp = client.post("/detect", files={"file": ("f.jpg", sample_jpg_bytes, "image/jpeg")})
-        blocker.join(timeout=2.0)
 
         assert resp.status_code == 200
         body = resp.json()
-        assert body["queue_wait_ms"] >= 80.0
-        assert body["inference_ms"] < 50.0
+        assert body["queue_wait_ms"] >= 70.0
+        assert body["inference_ms"] < 40.0
         assert "edgevision_queue_wait_ms_total" in client.get("/metrics").text
 
 
