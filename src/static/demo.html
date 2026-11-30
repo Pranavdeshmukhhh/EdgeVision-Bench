@@ -476,6 +476,7 @@
       let loadedImage = null;
       let debounceTimer = null;
       let activeController = null;
+      let requestGen = 0;
 
       function classColor(classId) {
         return PALETTE[Math.abs(Number(classId) || 0) % PALETTE.length];
@@ -581,6 +582,7 @@
 
       async function runInference() {
         if (!selectedFile) return;
+        const myGen = ++requestGen;
         if (activeController) activeController.abort();
         activeController = new AbortController();
 
@@ -607,18 +609,21 @@
           });
           const reqId = resp.headers.get("x-request-id") || "";
           const payload = await resp.json().catch(() => ({}));
+          if (myGen !== requestGen) return;
           if (!resp.ok) {
             throw new Error(`HTTP ${resp.status}: ${payload.detail || resp.statusText}`);
           }
           drawScene(payload.detections);
           renderMetrics(payload, reqId);
         } catch (err) {
-          if (err.name !== "AbortError") {
+          if (myGen === requestGen && err.name !== "AbortError") {
             showError(err.message || "Inference request failed.");
           }
         } finally {
-          runBtn.disabled = !selectedFile;
-          runBtn.textContent = "Run Detection";
+          if (myGen === requestGen) {
+            runBtn.disabled = !selectedFile;
+            runBtn.textContent = "Run Detection";
+          }
         }
       }
 

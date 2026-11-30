@@ -1,4 +1,4 @@
-"""Generate side-by-side ONNX FP32 vs Static INT8 detection proof on held-out COCO128."""
+"""Generate side-by-side ONNX FP32 vs Static INT8 detection proof on COCO128 [64:]."""
 
 from __future__ import annotations
 
@@ -213,7 +213,7 @@ def generate_visual_diff(
         image_bgr,
         fp32_dets,
         header_title=f"ONNX FP32: {fp32_mb:.2f} MB | {fp32_ms:.1f} ms",
-        header_subtitle=f"{len(fp32_dets)} detections | Held-out COCO128 ({image_path.name})",
+        header_subtitle=f"{len(fp32_dets)} detections | COCO128 [64:] ({image_path.name})",
         accent_bgr=(235, 160, 52),
     )
     right_panel = draw_detections_panel(

@@ -4,6 +4,7 @@
 *.onnx.data
 models/*.pt
 models/*.onnx
+models/*.manifest.json
 
 # Datasets & benchmark scratch
 datasets/

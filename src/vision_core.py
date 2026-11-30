@@ -73,10 +73,12 @@ def _normalize_imgsz(imgsz: int | tuple[int, int]) -> tuple[int, int]:
     if (
         isinstance(imgsz, tuple)
         and len(imgsz) == 2
+        and isinstance(imgsz[0], int)
         and not isinstance(imgsz[0], bool)
+        and isinstance(imgsz[1], int)
         and not isinstance(imgsz[1], bool)
     ):
-        h, w = int(imgsz[0]), int(imgsz[1])
+        h, w = imgsz
         if h <= 0 or w <= 0:
             raise ValueError(f"imgsz dimensions must be positive, got {imgsz}")
         return (h, w)

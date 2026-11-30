@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.metadata
+import json
 import logging
 import shutil
 import tempfile
 import warnings
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -69,8 +73,96 @@ def collect_calibration_images(
     return images[: max(max_images, min_images)]
 
 
+def derive_manifest_path(int8_output_path: Path) -> Path:
+    """Return the JSON provenance sidecar path paired with an exported INT8 ONNX model."""
+    return int8_output_path.with_suffix(".manifest.json")
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Compute hex SHA-256 digest of a file in streaming 64 KiB chunks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65_536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def get_git_commit(repo_root: Path | None = None) -> str:
+    """Read current git commit SHA from .git metadata without spawning a subprocess."""
+    root = repo_root or Path(__file__).resolve().parent.parent
+    git_dir = root / ".git"
+    head_file = git_dir / "HEAD"
+    if not head_file.is_file():
+        return "unknown"
+    head_text = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+    if not head_text:
+        return "unknown"
+    if head_text.startswith("ref: "):
+        ref_rel = head_text[5:].strip()
+        ref_file = git_dir / ref_rel
+        if ref_file.is_file():
+            sha = ref_file.read_text(encoding="utf-8", errors="ignore").strip()
+            return sha or "unknown"
+        packed_refs = git_dir / "packed-refs"
+        if packed_refs.is_file():
+            for line in packed_refs.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not line or line.startswith(("#", "^")):
+                    continue
+                parts = line.split(" ", 1)
+                if len(parts) == 2 and parts[1].strip() == ref_rel:
+                    return parts[0].strip()
+        return "unknown"
+    return head_text
+
+
+def _get_ultralytics_version() -> str:
+    try:
+        return importlib.metadata.version("ultralytics")
+    except importlib.metadata.PackageNotFoundError:
+        return "not-installed"
+
+
+def write_quant_manifest(
+    int8_output_path: Path,
+    *,
+    fp32_model_path: Path,
+    weights: str | Path,
+    calib_images: Sequence[Path],
+    per_channel: bool,
+    quant_format: QuantFormat,
+) -> Path:
+    """Write sidecar provenance manifest alongside an exported Static INT8 ONNX model."""
+    manifest_path = derive_manifest_path(int8_output_path)
+    payload: dict[str, Any] = {
+        "model_sha256": compute_file_sha256(int8_output_path),
+        "fp32_sha256": compute_file_sha256(fp32_model_path) if fp32_model_path.is_file() else "",
+        "weights": str(weights),
+        "num_calib": len(calib_images),
+        "calib_files": [Path(p).name for p in calib_images],
+        "per_channel": bool(per_channel),
+        "quant_format": quant_format.name.lower(),
+        "ultralytics_version": _get_ultralytics_version(),
+        "git_commit": get_git_commit(),
+    }
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return manifest_path
+
+
+def read_quant_manifest(int8_output_path: Path) -> dict[str, Any] | None:
+    """Load sidecar quantization manifest JSON if present and structurally valid."""
+    manifest_path = derive_manifest_path(int8_output_path)
+    if not manifest_path.is_file():
+        return None
+    try:
+        loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
 def ensure_coco128_calib_dir(calib_dir: str | Path) -> Path:
-    """Resolve calib_dir, downloading coco128 into datasets/coco128 when default path is missing."""
+    """Resolve calib_dir, recovering or downloading coco128 when default path is missing or incomplete."""
     target = Path(calib_dir)
     if target.exists() and not target.is_dir():
         raise NotADirectoryError(f"Calibration path is not a directory: {target}")
@@ -87,6 +179,14 @@ def ensure_coco128_calib_dir(calib_dir: str | Path) -> Path:
     if target.resolve() != DEFAULT_CALIB_DIR.resolve():
         raise FileNotFoundError(f"Custom calibration directory not found: {target}")
 
+    local_root = Path("datasets/coco128")
+    if local_root.exists():
+        logger.warning(
+            "Incomplete default calibration cache at %s; clearing before fresh download.",
+            local_root,
+        )
+        shutil.rmtree(local_root)
+
     try:
         from ultralytics.data.utils import check_det_dataset
     except ImportError as exc:
@@ -97,11 +197,21 @@ def ensure_coco128_calib_dir(calib_dir: str | Path) -> Path:
     info = check_det_dataset("coco128.yaml")
     downloaded_images = Path(info["train"])
     downloaded_root = downloaded_images.parent.parent
-    local_root = Path("datasets/coco128")
-    if downloaded_root.resolve() != local_root.resolve() and not target.exists():
+    if downloaded_root.resolve() != local_root.resolve():
         local_root.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(downloaded_root, local_root, dirs_exist_ok=True)
-    return target if target.exists() else downloaded_images
+
+    resolved = target if target.is_dir() else downloaded_images
+    recovered_count = (
+        sum(1 for p in resolved.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+        if resolved.is_dir()
+        else 0
+    )
+    if recovered_count < MIN_CALIB_IMAGES:
+        raise RuntimeError(
+            f"COCO128 calibration recovery left only {recovered_count} images (< {MIN_CALIB_IMAGES}) in {resolved}"
+        )
+    return resolved
 
 
 class LetterboxCalibrationDataReader(CalibrationDataReader):
@@ -389,6 +499,14 @@ def run_export_pipeline(args: argparse.Namespace) -> tuple[Path, Path]:
         calib_images=calib_images,
         imgsz=args.imgsz,
         calib_method=method,
+        per_channel=per_channel,
+        quant_format=qfmt,
+    )
+    write_quant_manifest(
+        int8_path,
+        fp32_model_path=fp32_path,
+        weights=args.weights,
+        calib_images=calib_images,
         per_channel=per_channel,
         quant_format=qfmt,
     )

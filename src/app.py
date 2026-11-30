@@ -23,10 +23,8 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 from fastapi import (
-    Depends,
     FastAPI,
     File,
-    Header,
     HTTPException,
     Query,
     Request,
@@ -52,8 +50,10 @@ RATE_LIMIT_REQUESTS: int = 60
 RATE_LIMIT_WINDOW_SECONDS: float = 60.0
 DEFAULT_INTRA_THREADS: int = 4
 DEFAULT_MAX_CONCURRENT_INFERENCES: int = 2
+MIN_CONF_THRES: float = 0.05
 
 API_KEY_ENV_VAR: str = "EDGEVISION_API_KEY"
+ALLOW_UNAUTHENTICATED_ENV_VAR: str = "EDGEVISION_ALLOW_UNAUTHENTICATED"
 MODEL_PATH_ENV_VAR: str = "EDGEVISION_MODEL_PATH"
 INTRA_THREADS_ENV_VAR: str = "EDGEVISION_INTRA_THREADS"
 DISABLE_DOCS_ENV_VAR: str = "EDGEVISION_DISABLE_DOCS"
@@ -61,6 +61,8 @@ MAX_CONCURRENT_INFERENCES_ENV_VAR: str = "EDGEVISION_MAX_CONCURRENT_INFERENCES"
 
 ALLOWED_METRIC_PATHS: frozenset[str] = frozenset({
     "/health",
+    "/livez",
+    "/readyz",
     "/demo",
     "/detect",
     "/detect/batch",
@@ -151,6 +153,7 @@ class DetectResponse(BaseModel):
     count: int
     detections: list[DetectionOut]
     preprocess_ms: float
+    queue_wait_ms: float = 0.0
     inference_ms: float
     postprocess_ms: float
     total_ms: float
@@ -166,6 +169,7 @@ class BatchDetectResponse(BaseModel):
     batched_execution: bool
     results: list[BatchItemResult]
     preprocess_ms: float
+    queue_wait_ms: float = 0.0
     inference_ms: float
     postprocess_ms: float
     total_ms: float
@@ -177,6 +181,10 @@ class HealthResponse(BaseModel):
     model: str | None
     providers: list[str]
     dynamic_batch: bool = False
+
+
+class LivezResponse(BaseModel):
+    status: str
 
 
 @runtime_checkable
@@ -230,6 +238,7 @@ class PrometheusMetrics:
         self._requests: dict[tuple[str, int], int] = defaultdict(int)
         self._rejected: dict[str, int] = defaultdict(int)
         self._inference_ms: dict[str, float] = defaultdict(float)
+        self._queue_wait_ms: dict[str, float] = defaultdict(float)
 
     def record_request(self, path: str, status_code: int) -> None:
         normalized = path if path in ALLOWED_METRIC_PATHS else "__unmatched__"
@@ -244,6 +253,10 @@ class PrometheusMetrics:
         with self._lock:
             self._inference_ms[model] += max(0.0, float(duration_ms))
 
+    def record_queue_wait_ms(self, model: str, duration_ms: float) -> None:
+        with self._lock:
+            self._queue_wait_ms[model] += max(0.0, float(duration_ms))
+
     @staticmethod
     def _esc(val: str) -> str:
         return val.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "")
@@ -253,6 +266,7 @@ class PrometheusMetrics:
             reqs = sorted(self._requests.items())
             rejs = sorted(self._rejected.items())
             infs = sorted(self._inference_ms.items())
+            waits = sorted(self._queue_wait_ms.items())
 
         lines: list[str] = [
             "# HELP edgevision_requests_total Total HTTP requests handled by path and status.",
@@ -274,6 +288,13 @@ class PrometheusMetrics:
         ])
         for model, total_ms in infs:
             lines.append(f'edgevision_inference_ms_total{{model="{self._esc(model)}"}} {total_ms:.3f}')
+
+        lines.extend([
+            "# HELP edgevision_queue_wait_ms_total Cumulative semaphore queue wait time in milliseconds.",
+            "# TYPE edgevision_queue_wait_ms_total counter",
+        ])
+        for model, wait_ms in waits:
+            lines.append(f'edgevision_queue_wait_ms_total{{model="{self._esc(model)}"}} {wait_ms:.3f}')
 
         return "\n".join(lines) + "\n"
 
@@ -345,6 +366,7 @@ class ONNXVisionEngine:
         self.imgsz = self._infer_input_hw(input_meta.shape)
         self.supports_dynamic_batch = self._supports_dynamic_batch(input_meta.shape)
         self.providers = list(self.session.get_providers())
+        self.is_warmed: bool = False
         logger.info(
             "Loaded ONNX Runtime session",
             extra={
@@ -367,6 +389,7 @@ class ONNXVisionEngine:
         with self._infer_semaphore:
             for _ in range(runs):
                 _ = self.session.run(None, {self.input_name: dummy})
+        self.is_warmed = True
         warmup_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         logger.info(
             "Warmed up ONNX Runtime session",
@@ -395,7 +418,7 @@ class ONNXVisionEngine:
         if len(shape) != 4:
             return False
         batch_dim = shape[0]
-        return not isinstance(batch_dim, int) or batch_dim != 1
+        return isinstance(batch_dim, str) or batch_dim is None
 
     def predict_bgr(
         self,
@@ -409,10 +432,12 @@ class ONNXVisionEngine:
         tensor, meta = preprocess(image_bgr, imgsz=self.imgsz)
         preprocess_ms = (time.perf_counter() - t_pre) * 1000.0
 
-        t_inf = time.perf_counter()
+        t_wait = time.perf_counter()
         with self._infer_semaphore:
+            queue_wait_ms = (time.perf_counter() - t_wait) * 1000.0
+            t_inf = time.perf_counter()
             raw_outputs = self.session.run(None, {self.input_name: tensor})
-        inference_ms = (time.perf_counter() - t_inf) * 1000.0
+            inference_ms = (time.perf_counter() - t_inf) * 1000.0
 
         t_post = time.perf_counter()
         detections = postprocess_per_class_nms(
@@ -430,6 +455,7 @@ class ONNXVisionEngine:
             "count": len(detections),
             "detections": [det.to_dict() for det in detections],
             "preprocess_ms": round(preprocess_ms, 3),
+            "queue_wait_ms": round(queue_wait_ms, 3),
             "inference_ms": round(inference_ms, 3),
             "postprocess_ms": round(postprocess_ms, 3),
             "total_ms": round(total_ms, 3),
@@ -453,8 +479,10 @@ class ONNXVisionEngine:
         batch_size = len(images_bgr)
         batched_execution = self.supports_dynamic_batch or batch_size == 1
 
-        t_inf = time.perf_counter()
+        t_wait = time.perf_counter()
         with self._infer_semaphore:
+            queue_wait_ms = (time.perf_counter() - t_wait) * 1000.0
+            t_inf = time.perf_counter()
             if batched_execution:
                 try:
                     raw_batch = self.session.run(None, {self.input_name: batch_tensor})[0]
@@ -476,7 +504,7 @@ class ONNXVisionEngine:
                     for i in range(batch_size)
                 ]
                 raw_batch = np.concatenate(slices, axis=0)
-        inference_ms = (time.perf_counter() - t_inf) * 1000.0
+            inference_ms = (time.perf_counter() - t_inf) * 1000.0
 
         t_post = time.perf_counter()
         batch_detections = postprocess_batch_per_class_nms(
@@ -489,6 +517,7 @@ class ONNXVisionEngine:
         total_ms = (time.perf_counter() - t_total) * 1000.0
 
         per_item_pre = round(preprocess_ms / batch_size, 3)
+        per_item_wait = round(queue_wait_ms / batch_size, 3)
         per_item_inf = round(inference_ms / batch_size, 3)
         per_item_post = round(postprocess_ms / batch_size, 3)
         per_item_total = round(total_ms / batch_size, 3)
@@ -501,6 +530,7 @@ class ONNXVisionEngine:
                 "count": len(dets),
                 "detections": [d.to_dict() for d in dets],
                 "preprocess_ms": per_item_pre,
+                "queue_wait_ms": per_item_wait,
                 "inference_ms": per_item_inf,
                 "postprocess_ms": per_item_post,
                 "total_ms": per_item_total,
@@ -512,6 +542,7 @@ class ONNXVisionEngine:
             "batched_execution": batched_execution,
             "items": items,
             "preprocess_ms": round(preprocess_ms, 3),
+            "queue_wait_ms": round(queue_wait_ms, 3),
             "inference_ms": round(inference_ms, 3),
             "postprocess_ms": round(postprocess_ms, 3),
             "total_ms": round(total_ms, 3),
@@ -594,97 +625,186 @@ class _StreamBodyTooLargeError(Exception):
     """Raised internally when a streamed request body exceeds the configured byte limit."""
 
 
+def _is_truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}
+
+
 class _EarlyContentLengthGuardMiddleware:
-    """Reject oversized Content-Length headers and chunked request streams before buffering."""
+    """Enforce pre-body rate limit, fail-closed auth, and upload byte caps at the ASGI layer."""
 
     _PATH_LIMITS: ClassVar[dict[str, int]] = {
         "/detect": MAX_SINGLE_CONTENT_LENGTH,
         "/detect/batch": MAX_BATCH_CONTENT_LENGTH,
     }
+    _PROTECTED_PATHS: ClassVar[frozenset[str]] = frozenset({"/detect", "/detect/batch", "/metrics"})
 
-    def __init__(self, app_inner: Any, metrics: PrometheusMetrics | None = None) -> None:
+    def __init__(
+        self,
+        app_inner: Any,
+        metrics: PrometheusMetrics | None = None,
+        rate_limiter: RateLimiter | None = None,
+    ) -> None:
         self.app = app_inner
         self.metrics = metrics
+        self.rate_limiter = rate_limiter
 
-    async def _send_rejection(self, send: Any, status_code: int, detail: str) -> None:
+    async def _send_rejection(
+        self,
+        send: Any,
+        status_code: int,
+        detail: str,
+        *,
+        reason: str | None = None,
+        extra_headers: Sequence[tuple[bytes, bytes]] = (),
+    ) -> None:
         if self.metrics is not None:
-            reason = (
+            metric_reason = reason or (
                 "payload_too_large"
                 if status_code == status.HTTP_413_CONTENT_TOO_LARGE
                 else "bad_request"
             )
-            self.metrics.record_rejected(reason)
+            self.metrics.record_rejected(metric_reason)
         body = json.dumps({"detail": detail}).encode("utf-8")
+        headers = [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode("ascii")),
+            *extra_headers,
+        ]
         await send({
             "type": "http.response.start",
             "status": status_code,
-            "headers": [
-                (b"content-type", b"application/json"),
-                (b"content-length", str(len(body)).encode("ascii")),
-            ],
+            "headers": headers,
         })
         await send({"type": "http.response.body", "body": body})
 
+    def _check_auth(self, scope: dict[str, Any], path: str) -> tuple[int, str, str] | None:
+        client = scope.get("client")
+        client_ip = client[0] if client else "unknown"
+        expected_key = os.environ.get(API_KEY_ENV_VAR, "")
+        if expected_key:
+            provided_key: str | None = None
+            for k, v in scope.get("headers", ()):
+                if k.lower() == b"x-api-key":
+                    provided_key = v.decode("latin-1")
+                    break
+            if not provided_key or not hmac.compare_digest(
+                provided_key.encode("utf-8"),
+                expected_key.encode("utf-8"),
+            ):
+                logger.warning(
+                    "Unauthorized request rejected pre-body",
+                    extra={"event": "auth_failed", "client_ip": client_ip, "path": path},
+                )
+                return (
+                    status.HTTP_401_UNAUTHORIZED,
+                    "Invalid or missing X-API-Key header.",
+                    "auth_failed",
+                )
+            return None
+
+        if _is_truthy_env(ALLOW_UNAUTHENTICATED_ENV_VAR):
+            return None
+
+        logger.warning(
+            "Rejected request because API authentication is not configured",
+            extra={"event": "auth_unconfigured", "client_ip": client_ip, "path": path},
+        )
+        return (
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Authentication is not configured. Set EDGEVISION_API_KEY or opt in with EDGEVISION_ALLOW_UNAUTHENTICATED=1.",
+            "auth_unconfigured",
+        )
+
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope.get("type") == "http" and scope.get("method") == "POST":
+        if scope.get("type") == "http":
             path = scope.get("path", "").rstrip("/") or "/"
-            max_len = self._PATH_LIMITS.get(path)
-            if max_len is not None:
-                raw_cl: str | None = None
-                for k, v in scope.get("headers", ()):
-                    if k.lower() == b"content-length":
-                        raw_cl = v.decode("latin-1")
-                        break
-                try:
-                    _check_content_length_header(raw_cl, max_len)
-                except HTTPException as exc:
-                    await self._send_rejection(send, exc.status_code, str(exc.detail))
+            if path in self._PROTECTED_PATHS:
+                client = scope.get("client")
+                client_ip = client[0] if client else "unknown"
+                if self.rate_limiter is not None:
+                    allowed, retry_after = self.rate_limiter.allow(client_ip)
+                    if not allowed:
+                        logger.warning(
+                            "Rate limit exceeded pre-body",
+                            extra={"event": "rate_limited", "client_ip": client_ip, "path": path},
+                        )
+                        retry_header = (
+                            b"retry-after",
+                            str(max(1, int(retry_after) + 1)).encode("ascii"),
+                        )
+                        await self._send_rejection(
+                            send,
+                            status.HTTP_429_TOO_MANY_REQUESTS,
+                            "Rate limit exceeded (60 requests per minute).",
+                            reason="rate_limited",
+                            extra_headers=(retry_header,),
+                        )
+                        return
+
+                auth_failure = self._check_auth(scope, path)
+                if auth_failure is not None:
+                    code, detail, reason = auth_failure
+                    await self._send_rejection(send, code, detail, reason=reason)
                     return
 
-                received = 0
-                exceeded = False
-                override_sent = False
-                limit_detail = f"Streamed request body exceeds maximum allowed {max_len} bytes."
+            if scope.get("method") == "POST":
+                max_len = self._PATH_LIMITS.get(path)
+                if max_len is not None:
+                    raw_cl: str | None = None
+                    for k, v in scope.get("headers", ()):
+                        if k.lower() == b"content-length":
+                            raw_cl = v.decode("latin-1")
+                            break
+                    try:
+                        _check_content_length_header(raw_cl, max_len)
+                    except HTTPException as exc:
+                        await self._send_rejection(send, exc.status_code, str(exc.detail))
+                        return
 
-                async def guarded_receive() -> dict[str, Any]:
-                    nonlocal received, exceeded
-                    message = await receive()
-                    if message.get("type") == "http.request":
-                        received += len(message.get("body", b""))
-                        if received > max_len:
-                            exceeded = True
-                            raise _StreamBodyTooLargeError()
-                    return message
+                    received = 0
+                    exceeded = False
+                    override_sent = False
+                    limit_detail = f"Streamed request body exceeds maximum allowed {max_len} bytes."
 
-                async def guarded_send(message: dict[str, Any]) -> None:
-                    nonlocal override_sent
-                    if exceeded:
-                        if not override_sent and message.get("type") == "http.response.start":
+                    async def guarded_receive() -> dict[str, Any]:
+                        nonlocal received, exceeded
+                        message = await receive()
+                        if message.get("type") == "http.request":
+                            received += len(message.get("body", b""))
+                            if received > max_len:
+                                exceeded = True
+                                raise _StreamBodyTooLargeError()
+                        return message
+
+                    async def guarded_send(message: dict[str, Any]) -> None:
+                        nonlocal override_sent
+                        if exceeded:
+                            if not override_sent and message.get("type") == "http.response.start":
+                                override_sent = True
+                                await self._send_rejection(
+                                    send,
+                                    status.HTTP_413_CONTENT_TOO_LARGE,
+                                    limit_detail,
+                                )
+                            return
+                        await send(message)
+
+                    try:
+                        await self.app(scope, guarded_receive, guarded_send)
+                    except _StreamBodyTooLargeError:
+                        if not override_sent:
                             override_sent = True
                             await self._send_rejection(
                                 send,
                                 status.HTTP_413_CONTENT_TOO_LARGE,
                                 limit_detail,
                             )
-                        return
-                    await send(message)
-
-                try:
-                    await self.app(scope, guarded_receive, guarded_send)
-                except _StreamBodyTooLargeError:
-                    if not override_sent:
-                        override_sent = True
-                        await self._send_rejection(
-                            send,
-                            status.HTTP_413_CONTENT_TOO_LARGE,
-                            limit_detail,
-                        )
-                return
+                    return
         await self.app(scope, receive, send)
 
 
 class _SecurityAndCorrelationMiddleware:
-    """Inject security headers, UUIDv4 X-Request-ID correlation, and Prometheus request counts."""
+    """Inject security headers, UUIDv4 X-Request-ID correlation, 500 safety net, and metrics."""
 
     def __init__(self, app_inner: Any, metrics: PrometheusMetrics) -> None:
         self.app = app_inner
@@ -704,9 +824,12 @@ class _SecurityAndCorrelationMiddleware:
         path = scope.get("path", "/")
         normalized_path = path.rstrip("/") or "/"
         token = _REQUEST_ID_CTX.set(request_id)
+        response_started = False
 
         async def send_with_headers(message: dict[str, Any]) -> None:
+            nonlocal response_started
             if message.get("type") == "http.response.start":
+                response_started = True
                 status_code = int(message.get("status", 500))
                 self.metrics.record_request(path, status_code)
                 headers = [
@@ -734,6 +857,22 @@ class _SecurityAndCorrelationMiddleware:
 
         try:
             await self.app(scope, receive, send_with_headers)
+        except Exception:
+            logger.exception(
+                "Unhandled exception during request handling",
+                extra={"event": "unhandled_exception", "path": path},
+            )
+            if not response_started:
+                body = json.dumps({"detail": "Internal server error."}).encode("utf-8")
+                await send_with_headers({
+                    "type": "http.response.start",
+                    "status": status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                })
+                await send_with_headers({"type": "http.response.body", "body": body})
         finally:
             _REQUEST_ID_CTX.reset(token)
 
@@ -850,25 +989,32 @@ def _decode_image_bgr(
         raise
 
     dims = _inspect_image_dimensions(raw_bytes, fmt)
-    if dims is not None:
-        hdr_w, hdr_h = dims
-        if hdr_w <= 0 or hdr_h <= 0:
-            if metrics is not None:
-                metrics.record_rejected("bad_request")
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Image header declares non-positive dimensions.",
-            )
-        if hdr_w * hdr_h > MAX_IMAGE_PIXELS:
-            if metrics is not None:
-                metrics.record_rejected("payload_too_large")
-            raise HTTPException(
-                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                detail=(
-                    f"Image header dimensions {hdr_w}x{hdr_h} exceed maximum allowed "
-                    f"{MAX_IMAGE_PIXELS} pixels."
-                ),
-            )
+    if dims is None:
+        if metrics is not None:
+            metrics.record_rejected("bad_request")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unable to parse valid {fmt.upper()} header dimensions.",
+        )
+
+    hdr_w, hdr_h = dims
+    if hdr_w <= 0 or hdr_h <= 0:
+        if metrics is not None:
+            metrics.record_rejected("bad_request")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Image header declares non-positive dimensions.",
+        )
+    if hdr_w * hdr_h > MAX_IMAGE_PIXELS:
+        if metrics is not None:
+            metrics.record_rejected("payload_too_large")
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=(
+                f"Image header dimensions {hdr_w}x{hdr_h} exceed maximum allowed "
+                f"{MAX_IMAGE_PIXELS} pixels."
+            ),
+        )
 
     buf = np.frombuffer(raw_bytes, dtype=np.uint8)
     image_bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
@@ -944,54 +1090,24 @@ def create_app(
             )
         return engine
 
-    def verify_api_key(
-        request: Request,
-        x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
-    ) -> None:
-        expected_key = os.environ.get(API_KEY_ENV_VAR, "")
-        if not expected_key:
-            return
-        if not x_api_key or not hmac.compare_digest(
-            x_api_key.encode("utf-8"),
-            expected_key.encode("utf-8"),
-        ):
-            metrics.record_rejected("auth_failed")
-            client_ip = request.client.host if request.client else "unknown"
-            logger.warning(
-                "Unauthorized inference request rejected",
-                extra={"event": "auth_failed", "client_ip": client_ip, "path": request.url.path},
-            )
+    @application.get("/livez", response_model=LivezResponse)
+    def livez() -> LivezResponse:
+        return LivezResponse(status="alive")
+
+    @application.get("/readyz", response_model=HealthResponse)
+    def readyz() -> HealthResponse:
+        engine = _try_autoload()
+        if engine is None or not engine.is_warmed:
             raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or missing X-API-Key header.",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Inference engine is not loaded and warmed up.",
             )
-
-    def enforce_rate_limit(request: Request) -> None:
-        # Use direct peer socket IP rather than spoofable X-Forwarded-For headers
-        client_ip = request.client.host if request.client else "unknown"
-        allowed, retry_after = limiter.allow(client_ip)
-        if not allowed:
-            metrics.record_rejected("rate_limited")
-            logger.warning(
-                "Rate limit exceeded",
-                extra={"event": "rate_limited", "client_ip": client_ip, "path": request.url.path},
-            )
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Rate limit exceeded (60 requests per minute).",
-                headers={"Retry-After": f"{max(1, int(retry_after) + 1)}"},
-            )
-
-    def enforce_single_content_length(request: Request) -> None:
-        _check_content_length_header(
-            request.headers.get("content-length"),
-            MAX_SINGLE_CONTENT_LENGTH,
-        )
-
-    def enforce_batch_content_length(request: Request) -> None:
-        _check_content_length_header(
-            request.headers.get("content-length"),
-            MAX_BATCH_CONTENT_LENGTH,
+        return HealthResponse(
+            status="ready",
+            model_loaded=True,
+            model=engine.model_name,
+            providers=engine.providers,
+            dynamic_batch=engine.supports_dynamic_batch,
         )
 
     @application.get("/health", response_model=HealthResponse)
@@ -1019,7 +1135,6 @@ def create_app(
     @application.get(
         "/metrics",
         include_in_schema=not disable_docs,
-        dependencies=[Depends(verify_api_key)],
     )
     def prometheus_metrics() -> PlainTextResponse:
         return PlainTextResponse(
@@ -1030,16 +1145,11 @@ def create_app(
     @application.post(
         "/detect",
         response_model=DetectResponse,
-        dependencies=[
-            Depends(enforce_single_content_length),
-            Depends(verify_api_key),
-            Depends(enforce_rate_limit),
-        ],
     )
     def detect(
         request: Request,
         file: Annotated[UploadFile, File(...)],
-        conf_thres: Annotated[float, Query(ge=0.0, le=1.0)] = 0.25,
+        conf_thres: Annotated[float, Query(ge=MIN_CONF_THRES, le=1.0)] = 0.25,
         iou_thres: Annotated[float, Query(ge=0.0, le=1.0)] = 0.45,
     ) -> DetectResponse:
         engine = _get_engine()
@@ -1050,6 +1160,7 @@ def create_app(
         result = engine.predict_bgr(image_bgr, conf_thres=conf_thres, iou_thres=iou_thres)
         result["total_ms"] = round((time.perf_counter() - t_req) * 1000.0, 3)
         metrics.record_inference_ms(engine.model_name, result["inference_ms"])
+        metrics.record_queue_wait_ms(engine.model_name, result["queue_wait_ms"])
 
         client_ip = request.client.host if request.client else "unknown"
         logger.info(
@@ -1061,6 +1172,7 @@ def create_app(
                 "model": result["model"],
                 "detections": result["count"],
                 "preprocess_ms": result["preprocess_ms"],
+                "queue_wait_ms": result["queue_wait_ms"],
                 "inference_ms": result["inference_ms"],
                 "postprocess_ms": result["postprocess_ms"],
                 "total_ms": result["total_ms"],
@@ -1071,16 +1183,11 @@ def create_app(
     @application.post(
         "/detect/batch",
         response_model=BatchDetectResponse,
-        dependencies=[
-            Depends(enforce_batch_content_length),
-            Depends(verify_api_key),
-            Depends(enforce_rate_limit),
-        ],
     )
     def detect_batch(
         request: Request,
         files: Annotated[list[UploadFile], File(...)],
-        conf_thres: Annotated[float, Query(ge=0.0, le=1.0)] = 0.25,
+        conf_thres: Annotated[float, Query(ge=MIN_CONF_THRES, le=1.0)] = 0.25,
         iou_thres: Annotated[float, Query(ge=0.0, le=1.0)] = 0.45,
     ) -> BatchDetectResponse:
         if not files:
@@ -1115,6 +1222,7 @@ def create_app(
         ]
         total_ms = round((time.perf_counter() - t_batch) * 1000.0, 3)
         metrics.record_inference_ms(engine.model_name, batch_pred["inference_ms"])
+        metrics.record_queue_wait_ms(engine.model_name, batch_pred["queue_wait_ms"])
 
         client_ip = request.client.host if request.client else "unknown"
         logger.info(
@@ -1127,6 +1235,7 @@ def create_app(
                 "batched_execution": batch_pred["batched_execution"],
                 "upload_filenames": safe_names,
                 "preprocess_ms": batch_pred["preprocess_ms"],
+                "queue_wait_ms": batch_pred["queue_wait_ms"],
                 "inference_ms": batch_pred["inference_ms"],
                 "postprocess_ms": batch_pred["postprocess_ms"],
                 "total_ms": total_ms,
@@ -1138,13 +1247,18 @@ def create_app(
             batched_execution=batch_pred["batched_execution"],
             results=results,
             preprocess_ms=batch_pred["preprocess_ms"],
+            queue_wait_ms=batch_pred["queue_wait_ms"],
             inference_ms=batch_pred["inference_ms"],
             postprocess_ms=batch_pred["postprocess_ms"],
             total_ms=total_ms,
         )
 
-    # Stack middleware: SecurityAndCorrelation is outermost so even 413 early rejections carry headers + X-Request-ID.
-    application.add_middleware(_EarlyContentLengthGuardMiddleware, metrics=metrics)
+    # Stack middleware: SecurityAndCorrelation is outermost so even 401/413/429/500/503 carry headers + X-Request-ID.
+    application.add_middleware(
+        _EarlyContentLengthGuardMiddleware,
+        metrics=metrics,
+        rate_limiter=limiter,
+    )
     application.add_middleware(_SecurityAndCorrelationMiddleware, metrics=metrics)
     application.state.rate_limiter = limiter
     application.state.metrics = metrics

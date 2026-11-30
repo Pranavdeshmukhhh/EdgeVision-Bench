@@ -42,7 +42,7 @@ jobs:
         run: pip-audit -r requirements.txt
 
       - name: Run Pytest with coverage
-        run: pytest --cov=src --cov-report=term-missing
+        run: pytest --cov=src --cov-report=term-missing --cov-fail-under=85
 
   docker-build:
     name: Docker Build (Ubuntu 24.04)

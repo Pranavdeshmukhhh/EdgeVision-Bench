@@ -33,8 +33,12 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.app import build_ort_session_options
 from src.export_onnx import (
+    compute_file_sha256,
     derive_export_paths,
+    derive_manifest_path,
     ensure_coco128_calib_dir,
+    get_git_commit,
+    read_quant_manifest,
     run_export_pipeline,
 )
 from src.vision_core import (
@@ -158,6 +162,29 @@ def verify_onnx_int8_graph(model_path: Path) -> dict[str, Any]:
         "qlinear_nodes": qlinear_nodes,
         "int8_uint8_initializers": int8_inits,
     }
+
+
+def verify_quant_manifest(
+    int8_path: Path,
+    *,
+    num_calib: int,
+    per_channel: bool,
+    quant_format: str = "qdq",
+) -> dict[str, Any] | None:
+    """Validate that an INT8 model's sidecar .manifest.json matches disk SHA-256 and settings."""
+    manifest = read_quant_manifest(int8_path)
+    if manifest is None or not int8_path.is_file():
+        return None
+    actual_sha = compute_file_sha256(int8_path)
+    if manifest.get("model_sha256") != actual_sha:
+        return None
+    if manifest.get("num_calib") != num_calib:
+        return None
+    if bool(manifest.get("per_channel")) is not bool(per_channel):
+        return None
+    if manifest.get("quant_format") != quant_format:
+        return None
+    return manifest
 
 
 def split_coco128_image_paths(
@@ -325,6 +352,7 @@ def evaluate_coco_detections(
     metrics = DetMetrics(names=names_dict)
 
     all_dets_for_map: list[list[Detection]] = []
+    all_dets_for_op: list[list[Detection]] = []
     postprocess_times_ms: list[float] = []
 
     for idx_img, (raw_out, meta, gt) in enumerate(
@@ -341,6 +369,16 @@ def evaluate_coco_detections(
         )
         postprocess_times_ms.append((time.perf_counter() - t0) * 1000.0)
         all_dets_for_map.append(dets)
+
+        op_dets = postprocess_per_class_nms(
+            raw_out,
+            meta=meta,
+            conf_thres=0.25,
+            iou_thres=0.45,
+            max_det=300,
+            multi_label=True,
+        )
+        all_dets_for_op.append(op_dets)
 
         tcls = torch.from_numpy(gt.classes)
         tbox = torch.from_numpy(gt.boxes_xyxy)
@@ -373,8 +411,9 @@ def evaluate_coco_detections(
 
     metrics.process()
     op_counts = _compute_operating_point_counts(
-        all_dets_for_map, ground_truth, conf_thres=0.25, iou_thres=0.50
+        all_dets_for_op, ground_truth, conf_thres=0.25, iou_thres=0.50
     )
+    op_counts["nms_iou_thres"] = 0.45
 
     per_class_ap: list[dict[str, Any]] = []
     nt_per_cls = metrics.nt_per_class if metrics.nt_per_class is not None else np.zeros(80, dtype=int)
@@ -650,7 +689,7 @@ def render_pareto_svg(data: dict[str, Any]) -> str:
             f'font-size="10.5" fill="#475569">{b["fps"]:.1f} FPS · {b["model_size_mb"]:.2f} MB</text>'
         )
 
-    # Right panel: 3 horizontal bar groups (Throughput FPS, Model Size MB, Held-Out mAP@50)
+    # Right panel: 3 horizontal bar groups (Throughput FPS, Model Size MB, COCO128 [64:] mAP@50)
     rx0, rw = 550.0, 265.0
     metric_specs = [
         ("Throughput (FPS) — higher is faster", "fps", max(max(fps_vals), 1.0), "{:.2f} FPS", 104.0),
@@ -685,8 +724,8 @@ def render_pareto_svg(data: dict[str, Any]) -> str:
             )
 
     split_badge = (
-        f"Disjoint COCO128 Split (calib {ds['calibration_slice']}={ds['calibration_images']}, "
-        f"held-out eval {ds['evaluation_slice']}={ds['images_evaluated']})"
+        f"Calibration-Disjoint COCO128 Split (calib {ds['calibration_slice']}={ds['calibration_images']}, "
+        f"eval {ds['evaluation_slice']}={ds['images_evaluated']})"
         if ds.get("disjoint_split")
         else f"Full COCO128 ({ds['images_evaluated']} images)"
     )
@@ -710,7 +749,7 @@ def render_pareto_svg(data: dict[str, Any]) -> str:
   <polyline points="{poly_pts}" fill="none" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="5,4"/>
   {"".join(bubble_elems)}
   <text x="{px0 + pw / 2.0:.1f}" y="{py0 + ph + 42:.1f}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#334155">Pure Inference Throughput (FPS → higher is faster)</text>
-  <text x="24" y="{py0 + ph / 2.0:.1f}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#334155" transform="rotate(-90 24 {py0 + ph / 2.0:.1f})">Held-Out COCO mAP@50</text>
+  <text x="24" y="{py0 + ph / 2.0:.1f}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#334155" transform="rotate(-90 24 {py0 + ph / 2.0:.1f})">COCO128 [64:] mAP@50</text>
 
   <line x1="522" y1="84" x2="522" y2="404" stroke="#E2E8F0" stroke-width="1"/>
   {"".join(bar_elems)}
@@ -743,8 +782,13 @@ def run_benchmark(
     fp32_path, int8_path = derive_export_paths(weights, Path("models"))
     images_dir = ensure_coco128_calib_dir(Path("datasets/coco128/images/train2017"))
 
-    if not fp32_path.is_file() or not int8_path.is_file():
-        logger.info("Exported ONNX models not found; running export_onnx pipeline first...")
+    manifest = verify_quant_manifest(
+        int8_path, num_calib=num_calib, per_channel=per_channel, quant_format="qdq"
+    )
+    if not fp32_path.is_file() or not int8_path.is_file() or manifest is None:
+        logger.info(
+            "ONNX models missing or INT8 manifest invalid/mismatched; running export_onnx pipeline..."
+        )
         export_args = argparse.Namespace(
             weights=weights,
             calib_dir=images_dir,
@@ -754,11 +798,19 @@ def run_benchmark(
             num_calib=num_calib,
             calib_method="minmax",
             per_channel=per_channel,
+            dynamic=True,
+            quant_format="qdq",
         )
         run_export_pipeline(export_args)
+        manifest = verify_quant_manifest(
+            int8_path, num_calib=num_calib, per_channel=per_channel, quant_format="qdq"
+        )
 
     fp32_graph_info = verify_onnx_fp32_graph(fp32_path)
     int8_graph_info = verify_onnx_int8_graph(int8_path)
+    fp32_sha256 = compute_file_sha256(fp32_path)
+    int8_sha256 = compute_file_sha256(int8_path)
+    git_commit = get_git_commit()
 
     calib_paths, eval_paths, total_dataset_images = split_coco128_image_paths(
         images_dir=images_dir,
@@ -784,6 +836,11 @@ def run_benchmark(
         tensors.append(tensor)
         metas.append(meta)
 
+    sess_opts = build_ort_session_options()
+    ort_intra_threads = sess_opts.intra_op_num_threads
+    torch.set_num_threads(ort_intra_threads)
+    pytorch_num_threads = torch.get_num_threads()
+
     rss_baseline = get_process_rss_mb()
 
     # 1. Load & verify true FP32 PyTorch model
@@ -796,9 +853,6 @@ def run_benchmark(
     rss_after_pt = get_process_rss_mb()
 
     # 2. Load ORT-tuned ONNX FP32 & ONNX Static INT8 sessions
-    sess_opts = build_ort_session_options()
-    ort_intra_threads = sess_opts.intra_op_num_threads
-
     sess_fp32 = ort.InferenceSession(
         str(fp32_path), sess_options=sess_opts, providers=["CPUExecutionProvider"]
     )
@@ -954,6 +1008,13 @@ def run_benchmark(
 
     payload: dict[str, Any] = {
         "environment": env_meta,
+        "provenance": {
+            "git_commit": git_commit,
+            "fp32_sha256": fp32_sha256,
+            "int8_sha256": int8_sha256,
+            "manifest_path": derive_manifest_path(int8_path).as_posix(),
+            "manifest_verified": manifest is not None,
+        },
         "config": {
             "weights": str(weights),
             "fp32_path": fp32_path.as_posix(),
@@ -962,6 +1023,7 @@ def run_benchmark(
             "per_channel": bool(per_channel),
             "disjoint_split": bool(disjoint_split),
             "ort_intra_threads": ort_intra_threads,
+            "pytorch_num_threads": pytorch_num_threads,
             "imgsz": imgsz,
             "warmup_iterations": num_warmup,
             "trials": trials,
@@ -970,7 +1032,7 @@ def run_benchmark(
             "trial_backend_orders": trial_orders,
         },
         "dataset": {
-            "name": "COCO128 (Ultralytics real validation subset)",
+            "name": "COCO128 (Ultralytics train2017 128-image smoke subset)",
             "total_dataset_images": total_dataset_images,
             "disjoint_split": bool(disjoint_split),
             "calibration_images": len(calib_paths),
@@ -1084,17 +1146,23 @@ def render_results_markdown(data: dict[str, Any]) -> str:
     prof_table = "\n".join(prof_rows) or "| N/A | N/A | N/A | N/A | N/A |"
 
     split_summary = (
-        f"Disjoint holdout enabled (`disjoint_split=True`): strictly first `{ds['calibration_images']}` sorted "
-        f"images (`{ds['calibration_slice']}`) reserved for Static INT8 calibration and strictly held-out last "
+        f"Calibration-disjoint smoke split enabled (`disjoint_split=True`): strictly first `{ds['calibration_images']}` sorted "
+        f"`train2017` images (`{ds['calibration_slice']}`) reserved for Static INT8 calibration and strictly separate last "
         f"`{ds['images_evaluated']}` sorted images (`{ds['evaluation_slice']}`) out of `{ds['total_dataset_images']}` "
-        f"total `coco128` images used for evaluation (zero calibration-to-evaluation leakage)."
+        f"total `coco128` images used for evaluation (zero calibration-to-evaluation leakage; note COCO128 is a `train2017` smoke subset, not unseen test data)."
         if ds["disjoint_split"]
         else f"Full dataset mode (`disjoint_split=False`): `{ds['images_evaluated']}` / `{ds['total_dataset_images']}` images (`{ds['evaluation_slice']}`)."
     )
+    prov = data.get("provenance", {})
+    git_commit = prov.get("git_commit", "unknown")
+    fp32_sha = prov.get("fp32_sha256", "unknown")
+    int8_sha = prov.get("int8_sha256", "unknown")
+    pt_threads = cfg.get("pytorch_num_threads", cfg.get("ort_intra_threads", 4))
+    ort_threads = cfg.get("ort_intra_threads", 4)
 
     return f"""# EdgeVision-Bench — Reproducible COCO128 Benchmark Report
 
-Generated (UTC): `{env['timestamp_utc']}`
+Generated (UTC): `{env['timestamp_utc']}` | Git Commit: `{git_commit}`
 
 ![EdgeVision-Bench Pareto Chart](pareto_chart.svg)
 
@@ -1107,40 +1175,40 @@ Generated (UTC): `{env['timestamp_utc']}`
 | **Operating System** | `{env['os']}` |
 | **CPU / Architecture** | `{env['cpu']}` (`{env['logical_cores']}` logical cores) |
 | **Python** | `{env['python_version']}` |
-| **PyTorch** | `{env['pytorch_version']}` (verified `{gv['pytorch_fp32_dtype']}`) |
-| **ONNX Runtime** | `{env['onnxruntime_version']}` (`CPUExecutionProvider`) |
+| **PyTorch** | `{env['pytorch_version']}` (verified `{gv['pytorch_fp32_dtype']}`, `num_threads={pt_threads}`) |
+| **ONNX Runtime** | `{env['onnxruntime_version']}` (`CPUExecutionProvider`, `intra_op={ort_threads}`) |
 | **ONNX / OpenCV / NumPy** | `{env['onnx_version']}` / `{env['opencv_version']}` / `{env['numpy_version']}` |
 | **Peak Benchmark RSS** | `{env['peak_rss_mb']:.2f} MB` |
 
 ---
 
-## 2. Dataset & Disjoint Calibration/Evaluation Split
+## 2. Dataset & Calibration-Disjoint Smoke Split
 
-* **Dataset:** `{ds['name']}` (`datasets/coco128/images/train2017` + `labels/train2017`, `{ds['total_dataset_images']}` total images)
+* **Dataset:** `{ds['name']}` (`datasets/coco128/images/train2017` + `labels/train2017`, `{ds['total_dataset_images']}` total images — note: COCO128 is a `train2017` smoke subset, not an unseen validation split)
 * **Calibration vs. Evaluation Split:** {split_summary}
-* **Held-Out Images Evaluated:** `{ds['images_evaluated']}` real images (`{ds['foreground_images']}` foreground images with objects + `{ds['background_no_object_images']}` background no-object images)
+* **COCO128 `[64:]` Images Evaluated:** `{ds['images_evaluated']}` real images (`{ds['foreground_images']}` foreground images with objects + `{ds['background_no_object_images']}` background no-object images)
 * **Ground-Truth Instances:** `{ds['unique_gt_instances']}` unique bounding boxes across `{ds['active_coco_classes']}` active classes (out of `{ds['total_coco_classes']}` COCO classes; exact duplicate annotation rows in raw `coco128` label files are deduplicated via `np.unique` matching Ultralytics `verify_image_label`)
 * **Category Mapping:** Contiguous YOLO `0..79` class IDs verified and cross-referenced against official MS COCO `1..90` category IDs (`COCO80_TO_COCO91`)
 
 ---
 
-## 3. Model Information & Graph Verification
+## 3. Model Information, Provenance & Graph Verification
 
-* **Base Weights:** `{cfg['weights']}` (`imgsz={cfg['imgsz']}x{cfg['imgsz']}`)
+* **Base Weights:** `{cfg['weights']}` (`imgsz={cfg['imgsz']}x{cfg['imgsz']}`) | **Git Commit:** `{git_commit}`
 * **PyTorch FP32 Verification:** Layers fused (`yolo.fuse()`), forced `.float().eval()`, verified `next(model.parameters()).dtype == torch.float32` across every parameter tensor.
-* **ONNX FP32 Verification (`{cfg['fp32_path']}`):** Opset `{gv['onnx_fp32']['opset']}`, `{gv['onnx_fp32']['total_nodes']}` nodes, `{gv['onnx_fp32']['fp32_initializers']}` `FLOAT` initializers, **`{gv['onnx_fp32']['quantized_ops']}` quantized ops**.
-* **ONNX Static INT8 Verification (`{cfg['int8_path']}`):** Opset `{gv['onnx_int8_static']['opset']}`, `{gv['onnx_int8_static']['total_nodes']}` total QDQ graph nodes (`{gv['onnx_int8_static']['quantize_linear_nodes']}` `QuantizeLinear` + `{gv['onnx_int8_static']['dequantize_linear_nodes']}` `DequantizeLinear`), **`{gv['onnx_int8_static']['int8_uint8_initializers']}` INT8/UINT8 quantized initializers**, calibrated over `{cfg['num_calib']}` real `coco128` letterboxed images (`per_channel={cfg['per_channel']}`, `disjoint_split={cfg['disjoint_split']}`).
+* **ONNX FP32 Verification (`{cfg['fp32_path']}`):** Opset `{gv['onnx_fp32']['opset']}`, `{gv['onnx_fp32']['total_nodes']}` nodes, `{gv['onnx_fp32']['fp32_initializers']}` `FLOAT` initializers, **`{gv['onnx_fp32']['quantized_ops']}` quantized ops**, SHA-256 `{fp32_sha}`.
+* **ONNX Static INT8 Verification (`{cfg['int8_path']}`):** Opset `{gv['onnx_int8_static']['opset']}`, `{gv['onnx_int8_static']['total_nodes']}` total QDQ graph nodes (`{gv['onnx_int8_static']['quantize_linear_nodes']}` `QuantizeLinear` + `{gv['onnx_int8_static']['dequantize_linear_nodes']}` `DequantizeLinear`), **`{gv['onnx_int8_static']['int8_uint8_initializers']}` INT8/UINT8 quantized initializers**, calibrated over `{cfg['num_calib']}` real `coco128` letterboxed images (`per_channel={cfg['per_channel']}`, `disjoint_split={cfg['disjoint_split']}`), SHA-256 `{int8_sha}`, manifest verified against `.manifest.json`.
 * **Numerical Integrity:** `NaN`/`Inf` check passed on every output tensor (`nan_inf_detected = {gv['nan_inf_detected']}`).
 
 ---
 
 ## 4. Benchmark Methodology
 
-* **Apples-to-Apples Pipeline:** All three backends consume identical `src.vision_core.preprocess()` (`{cfg['imgsz']}x{cfg['imgsz']}` letterbox, `BGR -> RGB`, `float32 / 255.0`, `NCHW`) tensors and decode raw outputs via `src.vision_core.postprocess_per_class_nms()`.
+* **Apples-to-Apples Pipeline:** All three backends consume identical `src.vision_core.preprocess()` (`{cfg['imgsz']}x{cfg['imgsz']}` letterbox, `BGR -> RGB`, `float32 / 255.0`, `NCHW`), share an identical `{pt_threads}`-thread CPU budget (`torch.set_num_threads({pt_threads})` and `intra_op_num_threads={ort_threads}`), and decode raw outputs via `src.vision_core.postprocess_per_class_nms()`.
 * **Reproducibility & Bias Control:** Fixed seed (`seed={cfg['seed']}`), `{cfg['warmup_iterations']}` untimed warmup iterations per backend, followed by **`{cfg['trials']}` full passes** (`{cfg['trials'] * ds['images_evaluated']}` timed inferences per backend) with both backend order and image order shuffled per trial:
 {orders_str}
 * **Pure Inference Timing:** `mean_ms`, `std_ms`, `median_ms`, and `p95_ms` measure pure `model(tensor)` / `session.run()` execution via `time.perf_counter()`. Shared preprocessing averaged `{cfg['preprocess_mean_ms']:.3f} ms/image`.
-* **COCO Accuracy Protocol:** Evaluated with Ultralytics' validated 101-point `DetMetrics` + `DetectionValidator.match_predictions` (`conf_thres=0.001`, `iou_thres=0.70`, `max_det=300`, IoU `0.50:0.05:0.95`, COCO ascending `image_id` tie-breaking), plus exact `TP`/`FP`/`FN` counts at the deployment operating point (`conf_thres=0.25`, `iou_thres=0.50`).
+* **COCO Accuracy Protocol:** Evaluated with Ultralytics' validated 101-point `DetMetrics` + `DetectionValidator.match_predictions` (`conf_thres=0.001`, `iou_thres=0.70`, `max_det=300`, IoU `0.50:0.05:0.95`, COCO ascending `image_id` tie-breaking), plus exact `TP`/`FP`/`FN` counts at the API deployment operating point (`conf_thres=0.25`, `nms_iou=0.45`, GT match `IoU>=0.50`).
 
 ---
 
@@ -1177,9 +1245,9 @@ Generated (UTC): `{env['timestamp_utc']}`
 | **mAP@50:95** | {b_fp32['map50_95']:.4f} | {b_int8['map50_95']:.4f} | {cmp['map50_95_diff_pp']:+.2f} pp | {cmp['map50_95_rel_pct']:+.2f}% |
 | **Precision (max-F1)** | {b_fp32['precision']:.4f} | {b_int8['precision']:.4f} | {cmp['precision_diff_pp']:+.2f} pp | {_pct_change(b_int8['precision'], b_fp32['precision']):+.2f}% |
 | **Recall (max-F1)** | {b_fp32['recall']:.4f} | {b_int8['recall']:.4f} | {cmp['recall_diff_pp']:+.2f} pp | {_pct_change(b_int8['recall'], b_fp32['recall']):+.2f}% |
-| **TP (`conf>=0.25, IoU>=0.50`)** | {op_fp32['true_positives']} (PT: {op_pt['true_positives']}) | {op_int8['true_positives']} | {op_int8['true_positives'] - op_fp32['true_positives']:+d} boxes | {_pct_change(op_int8['true_positives'], op_fp32['true_positives']):+.2f}% |
-| **FP (`conf>=0.25, IoU>=0.50`)** | {op_fp32['false_positives']} (PT: {op_pt['false_positives']}) | {op_int8['false_positives']} | {op_int8['false_positives'] - op_fp32['false_positives']:+d} boxes | {_pct_change(op_int8['false_positives'], op_fp32['false_positives']):+.2f}% |
-| **FN (`conf>=0.25, IoU>=0.50`)** | {op_fp32['false_negatives']} (PT: {op_pt['false_negatives']}) | {op_int8['false_negatives']} | {op_int8['false_negatives'] - op_fp32['false_negatives']:+d} boxes | {_pct_change(op_int8['false_negatives'], op_fp32['false_negatives']):+.2f}% |
+| **TP (`conf>=0.25, nms=0.45, IoU>=0.50`)** | {op_fp32['true_positives']} (PT: {op_pt['true_positives']}) | {op_int8['true_positives']} | {op_int8['true_positives'] - op_fp32['true_positives']:+d} boxes | {_pct_change(op_int8['true_positives'], op_fp32['true_positives']):+.2f}% |
+| **FP (`conf>=0.25, nms=0.45, IoU>=0.50`)** | {op_fp32['false_positives']} (PT: {op_pt['false_positives']}) | {op_int8['false_positives']} | {op_int8['false_positives'] - op_fp32['false_positives']:+d} boxes | {_pct_change(op_int8['false_positives'], op_fp32['false_positives']):+.2f}% |
+| **FN (`conf>=0.25, nms=0.45, IoU>=0.50`)** | {op_fp32['false_negatives']} (PT: {op_pt['false_negatives']}) | {op_int8['false_negatives']} | {op_int8['false_negatives'] - op_fp32['false_negatives']:+d} boxes | {_pct_change(op_int8['false_negatives'], op_fp32['false_negatives']):+.2f}% |
 
 ### Per-Class AP Breakdown (Top 15 Active Classes by Ground-Truth Instance Count)
 
@@ -1228,7 +1296,7 @@ Generated (UTC): `{env['timestamp_utc']}`
 * **Validation Gates:** Verified via `ruff check src tests benchmarks`, `pytest --cov=src --cov-report=term-missing`, and `docker build -t edgevision-bench:ci .` in GitHub Actions.
 * **Remaining Limitations:**
   * **Hybrid CPU Thread Scheduling:** On hybrid Intel Core Ultra CPUs (`{env['logical_cores']}` logical threads across P/E/LP-E cores), `SiLU` activations execute in FP32 between quantized `Conv` blocks, bounding single-stream INT8 vs ONNX FP32 wall-clock gains while still cutting disk size by **`{cmp['compression_ratio']:.2f}x`** (`{b_fp32['model_size_mb']:.2f} MB -> {b_int8['model_size_mb']:.2f} MB`) and accelerating inference vs PyTorch FP32 by **`{b_int8['speedup_vs_pytorch_fp32']:.2f}x`**.
-  * **PTQ Accuracy Delta:** Static INT8 post-training quantization without QAT incurs `{cmp['map50_diff_pp']:+.2f} pp` on `mAP@50` and `{cmp['map50_95_diff_pp']:+.2f} pp` on `mAP@50:95` on the strictly disjoint held-out split.
+  * **PTQ Accuracy Delta:** Static INT8 post-training quantization without QAT incurs `{cmp['map50_diff_pp']:+.2f} pp` on `mAP@50` and `{cmp['map50_95_diff_pp']:+.2f} pp` on `mAP@50:95` on the calibration-disjoint `[64:]` COCO128 `train2017` smoke split.
   * **Per-Process Rate Limiter:** `InMemoryRateLimiter` tracks sliding windows per OS process; multi-worker deployments should back rate limiting with Redis.
 """
 
@@ -1258,7 +1326,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--disjoint-split",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Evaluate strictly on held-out [64:] COCO128 images disjoint from [:64] calibration (default: True).",
+        help="Evaluate on [64:] COCO128 train2017 smoke images disjoint from [:64] calibration (default: True).",
     )
     parser.add_argument(
         "--max-images",

@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import struct
+import sys
+import threading
+import time
+import types
 import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -31,9 +36,11 @@ from benchmarks.run_edge_bench import (
     split_coco128_image_paths,
     verify_onnx_fp32_graph,
     verify_onnx_int8_graph,
+    verify_quant_manifest,
 )
 from src import export_onnx
 from src.app import (
+    ALLOW_UNAUTHENTICATED_ENV_VAR,
     API_KEY_ENV_VAR,
     DISABLE_DOCS_ENV_VAR,
     INTRA_THREADS_ENV_VAR,
@@ -58,8 +65,10 @@ from src.export_onnx import (
     build_arg_parser,
     collect_calibration_images,
     derive_export_paths,
+    derive_manifest_path,
     ensure_coco128_calib_dir,
     quantize_fp32_to_int8_static,
+    read_quant_manifest,
 )
 from src.vision_core import (
     COCO80_TO_COCO91,
@@ -175,6 +184,12 @@ def _build_quantizable_conv_onnx(model_path: Path, imgsz: int = 32) -> Path:
     return model_path
 
 
+@pytest.fixture(autouse=True)
+def _default_test_auth_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opt existing non-auth unit tests into explicit local unauthenticated mode by default."""
+    monkeypatch.setenv(ALLOW_UNAUTHENTICATED_ENV_VAR, "1")
+
+
 @pytest.fixture
 def rng() -> np.random.Generator:
     return np.random.default_rng(42)
@@ -241,7 +256,10 @@ def test_preprocess_rejects_invalid_arrays(bad_input: np.ndarray) -> None:
         preprocess(bad_input, imgsz=640)
 
 
-@pytest.mark.parametrize("bad_imgsz", [0, -64, True, False, (True, 640), (640,), "640"])
+@pytest.mark.parametrize(
+    "bad_imgsz",
+    [0, -64, True, False, (True, 640), (640.5, 640), (640, 640.0), ("640", 640), (640,), "640"],
+)
 def test_preprocess_rejects_invalid_imgsz_including_bool(bad_imgsz: object) -> None:
     # Bug #2 regression: bool subclasses int in Python and must be rejected
     img = np.zeros((32, 32, 3), dtype=np.uint8)
@@ -421,10 +439,17 @@ def test_endpoints_are_plain_synchronous_functions(deterministic_onnx_path: Path
     app = create_app(model_path=deterministic_onnx_path)
     checked = 0
     for route in app.routes:
-        if getattr(route, "path", None) in {"/health", "/metrics", "/detect", "/detect/batch"}:
+        if getattr(route, "path", None) in {
+            "/health",
+            "/livez",
+            "/readyz",
+            "/metrics",
+            "/detect",
+            "/detect/batch",
+        }:
             assert not inspect.iscoroutinefunction(route.endpoint)
             checked += 1
-    assert checked == 4
+    assert checked == 6
 
 
 def test_health_detect_and_batch_endpoints(
@@ -1163,3 +1188,301 @@ def test_generate_visual_diff_rendering(
     loaded = cv2.imread(str(out_png))
     assert loaded is not None
     assert loaded.shape == (240 + HEADER_HEIGHT_PX, 320 * 2 + 4, 3)
+
+
+def test_fail_closed_auth_503_and_key_precedence(
+    deterministic_onnx_path: Path,
+    sample_jpg_bytes: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject protected routes with 503 when neither key nor explicit opt-in is set."""
+    monkeypatch.delenv(API_KEY_ENV_VAR, raising=False)
+    monkeypatch.delenv(ALLOW_UNAUTHENTICATED_ENV_VAR, raising=False)
+
+    app = create_app(model_path=deterministic_onnx_path)
+    client = TestClient(app)
+
+    assert client.get("/livez").status_code == 200
+    assert client.get("/metrics").status_code == 503
+    assert client.post("/detect", files={"file": ("f.jpg", sample_jpg_bytes, "image/jpeg")}).status_code == 503
+    assert client.post("/detect/batch", files=[("files", ("f.jpg", sample_jpg_bytes, "image/jpeg"))]).status_code == 503
+
+    # EDGEVISION_API_KEY takes precedence even if EDGEVISION_ALLOW_UNAUTHENTICATED=1 is set
+    monkeypatch.setenv(ALLOW_UNAUTHENTICATED_ENV_VAR, "1")
+    monkeypatch.setenv(API_KEY_ENV_VAR, "strict-key")
+    assert client.get("/metrics").status_code == 401
+    assert client.get("/metrics", headers={"X-API-Key": "strict-key"}).status_code == 200
+
+
+def test_pre_auth_body_non_ingestion(
+    deterministic_onnx_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ASGI pre-body guard must reject 401 and 503 without ever calling ASGI receive()."""
+    app = create_app(model_path=deterministic_onnx_path)
+
+    async def _invoke(headers: list[tuple[bytes, bytes]]) -> tuple[int, int]:
+        receive_calls = 0
+        sent: list[dict[str, object]] = []
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/detect",
+            "raw_path": b"/detect",
+            "query_string": b"",
+            "headers": headers,
+            "client": ("127.0.0.1", 55555),
+            "server": ("testserver", 80),
+        }
+
+        async def _spy_receive() -> dict[str, object]:
+            nonlocal receive_calls
+            receive_calls += 1
+            return {"type": "http.request", "body": b"huge-body", "more_body": False}
+
+        async def _collect_send(message: dict[str, object]) -> None:
+            sent.append(message)
+
+        await app(scope, _spy_receive, _collect_send)
+        start = next(m for m in sent if m["type"] == "http.response.start")
+        return int(start["status"]), receive_calls  # type: ignore[arg-type]
+
+    monkeypatch.delenv(API_KEY_ENV_VAR, raising=False)
+    monkeypatch.delenv(ALLOW_UNAUTHENTICATED_ENV_VAR, raising=False)
+    status_503, calls_503 = asyncio.run(_invoke([(b"content-length", b"999999")]))
+    assert status_503 == 503 and calls_503 == 0
+
+    monkeypatch.setenv(API_KEY_ENV_VAR, "expected-key")
+    status_401, calls_401 = asyncio.run(
+        _invoke([(b"x-api-key", b"bad-key"), (b"content-length", b"999999")])
+    )
+    assert status_401 == 401 and calls_401 == 0
+
+
+def test_rate_limit_runs_before_auth_401_to_429(
+    deterministic_onnx_path: Path,
+    sample_jpg_bytes: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rate limiter must execute before API-key check so invalid-key floods trigger 429."""
+    monkeypatch.setenv(API_KEY_ENV_VAR, "expected-secret")
+    limiter = InMemoryRateLimiter(max_requests=3, window_seconds=60.0)
+    app = create_app(model_path=deterministic_onnx_path, rate_limiter=limiter)
+    client = TestClient(app)
+
+    for _ in range(3):
+        r = client.post(
+            "/detect",
+            headers={"X-API-Key": "wrong-key"},
+            files={"file": ("f.jpg", sample_jpg_bytes, "image/jpeg")},
+        )
+        assert r.status_code == 401
+
+    r_429 = client.post(
+        "/detect",
+        headers={"X-API-Key": "wrong-key"},
+        files={"file": ("f.jpg", sample_jpg_bytes, "image/jpeg")},
+    )
+    assert r_429.status_code == 429
+    assert "retry-after" in r_429.headers
+
+
+def test_inference_ms_excludes_semaphore_wait_and_tracks_queue_wait_ms(
+    deterministic_onnx_path: Path,
+    sample_jpg_bytes: bytes,
+) -> None:
+    """inference_ms captures only session.run(); semaphore contention goes to queue_wait_ms."""
+    app = create_app(model_path=deterministic_onnx_path)
+    with TestClient(app) as client:
+        engine = app.state.engine_state["engine"]
+        assert engine is not None
+
+        held = threading.Event()
+
+        def _occupy_slots() -> None:
+            for _ in range(engine.max_concurrent_inferences):
+                engine._infer_semaphore.acquire()
+            held.set()
+            time.sleep(0.12)
+            for _ in range(engine.max_concurrent_inferences):
+                engine._infer_semaphore.release()
+
+        blocker = threading.Thread(target=_occupy_slots, daemon=True)
+        blocker.start()
+        assert held.wait(timeout=2.0)
+
+        resp = client.post("/detect", files={"file": ("f.jpg", sample_jpg_bytes, "image/jpeg")})
+        blocker.join(timeout=2.0)
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["queue_wait_ms"] >= 80.0
+        assert body["inference_ms"] < 50.0
+        assert "edgevision_queue_wait_ms_total" in client.get("/metrics").text
+
+
+def test_livez_200_and_readyz_503_vs_200(
+    tmp_path: Path,
+    deterministic_onnx_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify /livez stays 200 while /readyz returns 503 until model is loaded and warmed up."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv(MODEL_PATH_ENV_VAR, raising=False)
+
+    no_model_client = TestClient(create_app(model_path=None))
+    assert no_model_client.get("/livez").status_code == 200
+    assert no_model_client.get("/readyz").status_code == 503
+
+    app_unwarmed = create_app(model_path=deterministic_onnx_path)
+    assert TestClient(app_unwarmed).get("/readyz").status_code == 503
+
+    with TestClient(app_unwarmed) as warmed_client:
+        assert warmed_client.get("/livez").status_code == 200
+        r_ready = warmed_client.get("/readyz")
+        assert r_ready.status_code == 200
+        assert r_ready.json()["model_loaded"] is True
+
+
+def test_unhandled_500_emits_security_headers_request_id_and_metric(
+    deterministic_onnx_path: Path,
+) -> None:
+    """Unhandled exceptions still emit security headers, X-Request-ID, and status=500 metric."""
+    app = create_app(model_path=deterministic_onnx_path)
+
+    @app.get("/_boom")
+    def _boom() -> dict[str, str]:
+        raise RuntimeError("simulated crash")
+
+    client = TestClient(app)
+    r_500 = client.get("/_boom")
+    assert r_500.status_code == 500
+    assert r_500.headers["x-content-type-options"] == "nosniff"
+    assert r_500.headers["x-frame-options"] == "DENY"
+    assert r_500.headers["cache-control"] == "no-store"
+    assert r_500.headers["content-security-policy"] == "default-src 'none'"
+    assert uuid.UUID(r_500.headers["x-request-id"], version=4)
+    assert 'edgevision_requests_total{path="__unmatched__",status="500"} 1' in client.get("/metrics").text
+
+
+def test_fail_closed_header_parser_never_calls_imdecode_and_conf_thres_bounds(
+    deterministic_onnx_path: Path,
+    sample_jpg_bytes: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unparseable supported headers reject with 400 pre-imdecode; conf_thres < 0.05 returns 422."""
+    app = create_app(model_path=deterministic_onnx_path)
+    client = TestClient(app)
+
+    assert (
+        client.post(
+            "/detect?conf_thres=0.01",
+            files={"file": ("f.jpg", sample_jpg_bytes, "image/jpeg")},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/detect/batch?conf_thres=0.04",
+            files=[("files", ("f.jpg", sample_jpg_bytes, "image/jpeg"))],
+        ).status_code
+        == 422
+    )
+
+    def _forbid_imdecode(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("cv2.imdecode must NOT be called when header parsing returns None")
+
+    monkeypatch.setattr("src.app.cv2.imdecode", _forbid_imdecode)
+    resp = client.post(
+        "/detect",
+        files={"file": ("truncated.jpg", b"\xff\xd8\xff\xe0corrupt", "image/jpeg")},
+    )
+    assert resp.status_code == 400
+    assert "JPEG" in resp.json()["detail"]
+
+
+def test_supports_dynamic_batch_rejects_static_batch_gt_1() -> None:
+    """Only symbolic string or None batch dimension qualifies as dynamic batching."""
+    assert ONNXVisionEngine._supports_dynamic_batch(["batch", 3, 640, 640]) is True
+    assert ONNXVisionEngine._supports_dynamic_batch([None, 3, 640, 640]) is True
+    assert ONNXVisionEngine._supports_dynamic_batch([1, 3, 640, 640]) is False
+    assert ONNXVisionEngine._supports_dynamic_batch([4, 3, 640, 640]) is False
+    assert ONNXVisionEngine._supports_dynamic_batch([3, 640, 640]) is False
+
+
+def test_quant_manifest_and_incomplete_calib_dir_recovery(
+    tmp_path: Path,
+    rng: np.random.Generator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify .manifest.json creation/validation and ensure_coco128_calib_dir incomplete-dir recovery."""
+    # 1. Manifest export & verification via export CLI
+    calib_dir = tmp_path / "m_calib"
+    calib_dir.mkdir()
+    for i in range(32):
+        cv2.imwrite(
+            str(calib_dir / f"m_{i:02d}.jpg"),
+            rng.integers(0, 256, size=(32, 32, 3), dtype=np.uint8),
+        )
+    out_dir = tmp_path / "m_out"
+
+    def _fake_export_fp32(
+        weights: str | Path,
+        fp32_output_path: Path,
+        imgsz: int = 32,
+        opset: int = 17,
+        dynamic: bool = True,
+    ) -> Path:
+        return _build_quantizable_conv_onnx(fp32_output_path, imgsz=imgsz)
+
+    monkeypatch.setattr("src.export_onnx.export_fp32_onnx", _fake_export_fp32)
+    rc = export_onnx.main([
+        "--weights", "yolov8s.pt",
+        "--calib-dir", str(calib_dir),
+        "--output-dir", str(out_dir),
+        "--imgsz", "32",
+        "--num-calib", "32",
+    ])
+    assert rc == 0
+
+    int8_path = out_dir / "yolov8s_int8_static.onnx"
+    manifest_path = derive_manifest_path(int8_path)
+    assert manifest_path.is_file()
+    manifest = read_quant_manifest(int8_path)
+    assert manifest is not None
+    assert manifest["num_calib"] == 32
+    assert manifest["per_channel"] is True
+    assert manifest["quant_format"] == "qdq"
+    assert len(manifest["calib_files"]) == 32
+    assert verify_quant_manifest(int8_path, num_calib=32, per_channel=True, quant_format="qdq") is not None
+    assert verify_quant_manifest(int8_path, num_calib=64, per_channel=True, quant_format="qdq") is None
+
+    # 2. ensure_coco128_calib_dir recovers incomplete default directory (< 32 images)
+    work_root = tmp_path / "fake_repo"
+    default_imgs = work_root / "datasets" / "coco128" / "images" / "train2017"
+    default_imgs.mkdir(parents=True)
+    for i in range(3):
+        cv2.imwrite(str(default_imgs / f"partial_{i}.jpg"), np.zeros((16, 16, 3), dtype=np.uint8))
+
+    fresh_imgs = tmp_path / "ultralytics_cache" / "coco128" / "images" / "train2017"
+    fresh_imgs.mkdir(parents=True)
+    for i in range(34):
+        cv2.imwrite(str(fresh_imgs / f"fresh_{i:02d}.jpg"), np.zeros((16, 16, 3), dtype=np.uint8))
+
+    fake_utils = types.ModuleType("ultralytics.data.utils")
+    fake_utils.check_det_dataset = lambda _name: {"train": str(fresh_imgs)}  # type: ignore[attr-defined]
+    fake_data = types.ModuleType("ultralytics.data")
+    fake_data.utils = fake_utils  # type: ignore[attr-defined]
+    fake_ultralytics = types.ModuleType("ultralytics")
+    fake_ultralytics.data = fake_data  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "ultralytics", fake_ultralytics)
+    monkeypatch.setitem(sys.modules, "ultralytics.data", fake_data)
+    monkeypatch.setitem(sys.modules, "ultralytics.data.utils", fake_utils)
+    monkeypatch.chdir(work_root)
+
+    recovered = ensure_coco128_calib_dir("datasets/coco128/images/train2017")
+    assert sum(1 for _ in recovered.glob("*.jpg")) == 34
