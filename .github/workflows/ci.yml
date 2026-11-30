@@ -107,18 +107,20 @@ jobs:
           pred[0, 4 + 1, 2] = 0.87
 
           zero_scale = helper.make_tensor("zero_scale", TensorProto.FLOAT, [1], [0.0])
+          reshape_shape = helper.make_tensor("reshape_shape", TensorProto.INT64, [3], [-1, 1, 1])
           base_pred = helper.make_tensor("base_pred", TensorProto.FLOAT, [1, 84, 6], pred.flatten().tolist())
           nodes = [
               helper.make_node("ReduceMean", inputs=["images"], outputs=["m"], axes=[1, 2, 3], keepdims=1),
               helper.make_node("Mul", inputs=["m", "zero_scale"], outputs=["z"]),
-              helper.make_node("Add", inputs=["z", "base_pred"], outputs=["output0"]),
+              helper.make_node("Reshape", inputs=["z", "reshape_shape"], outputs=["z3d"]),
+              helper.make_node("Add", inputs=["z3d", "base_pred"], outputs=["output0"]),
           ]
           graph = helper.make_graph(
               nodes=nodes,
               name="ci_smoke_yolov8",
               inputs=[helper.make_tensor_value_info("images", TensorProto.FLOAT, [1, 3, 64, 64])],
               outputs=[helper.make_tensor_value_info("output0", TensorProto.FLOAT, [1, 84, 6])],
-              initializer=[zero_scale, base_pred],
+              initializer=[zero_scale, reshape_shape, base_pred],
           )
           model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
           onnx.checker.check_model(model)
