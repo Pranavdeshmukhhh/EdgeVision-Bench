@@ -17,8 +17,8 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, defaultdict, deque
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
-from contextlib import asynccontextmanager, contextmanager, suppress
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1062,8 +1062,8 @@ def _is_truthy_env(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}
 
 
-class _EarlyContentLengthGuardMiddleware:
-    """Enforce pre-body rate limit, fail-closed auth, and upload byte caps at the ASGI layer."""
+class _PreBodySecurityGuardMiddleware:
+    """Enforce pre-body rate limit, fail-closed auth, upload byte caps, and admission control at the ASGI layer."""
 
     _PATH_LIMITS: ClassVar[dict[str, int]] = {
         "/detect": MAX_SINGLE_CONTENT_LENGTH,
@@ -1076,10 +1076,23 @@ class _EarlyContentLengthGuardMiddleware:
         app_inner: Any,
         metrics: PrometheusMetrics | None = None,
         rate_limiter: RateLimiter | None = None,
+        max_in_flight: int | None = None,
+        admission_timeout: float = DEFAULT_ADMISSION_TIMEOUT_SECONDS,
     ) -> None:
         self.app = app_inner
         self.metrics = metrics
         self.rate_limiter = rate_limiter
+        self.max_in_flight = _resolve_max_in_flight_requests(max_in_flight)
+        self.admission_timeout = admission_timeout
+        self._sem_loop: asyncio.AbstractEventLoop | None = None
+        self._admission_semaphore: asyncio.Semaphore | None = None
+
+    def _get_admission_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._admission_semaphore is None or self._sem_loop is not loop:
+            self._sem_loop = loop
+            self._admission_semaphore = asyncio.Semaphore(self.max_in_flight)
+        return self._admission_semaphore
 
     async def _send_rejection(
         self,
@@ -1226,6 +1239,18 @@ class _EarlyContentLengthGuardMiddleware:
                             return
                         await send(message)
 
+                    sem = self._get_admission_semaphore()
+                    try:
+                        await asyncio.wait_for(sem.acquire(), timeout=self.admission_timeout)
+                    except TimeoutError:
+                        await self._send_rejection(
+                            send,
+                            status.HTTP_503_SERVICE_UNAVAILABLE,
+                            "Server busy: in-flight request admission limit reached.",
+                            reason="admission_full",
+                        )
+                        return
+
                     try:
                         await self.app(scope, guarded_receive, guarded_send)
                     except _StreamBodyTooLargeError:
@@ -1236,8 +1261,13 @@ class _EarlyContentLengthGuardMiddleware:
                                 HTTP_413_STATUS,
                                 limit_detail,
                             )
+                    finally:
+                        sem.release()
                     return
         await self.app(scope, receive, send)
+
+
+_EarlyContentLengthGuardMiddleware = _PreBodySecurityGuardMiddleware
 
 
 class _SecurityAndCorrelationMiddleware:
@@ -1495,6 +1525,8 @@ def _decode_image_bgr(
 def create_app(
     model_path: str | Path | None = None,
     rate_limiter: RateLimiter | None = None,
+    *,
+    admission_timeout: float = DEFAULT_ADMISSION_TIMEOUT_SECONDS,
 ) -> FastAPI:
     """Create a configured, thread-safe FastAPI EdgeVision inference application."""
     disable_docs = _is_truthy_env(DISABLE_DOCS_ENV_VAR)
@@ -1503,7 +1535,7 @@ def create_app(
         max_requests=_resolve_rate_limit_requests()
     )
     metrics = PrometheusMetrics()
-    admission_semaphore = threading.BoundedSemaphore(_resolve_max_in_flight_requests())
+    max_in_flight = _resolve_max_in_flight_requests()
     engine_lock = threading.Lock()
     state: dict[str, ONNXVisionEngine | None] = {"engine": None}
 
@@ -1560,24 +1592,9 @@ def create_app(
         lifespan=lifespan,
     )
 
-    @contextmanager
-    def _acquire_admission() -> Iterator[None]:
-        acquired = admission_semaphore.acquire(timeout=DEFAULT_ADMISSION_TIMEOUT_SECONDS)
-        if not acquired:
-            metrics.record_rejected("admission_full")
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Server busy: in-flight request admission limit reached.",
-            )
-        try:
-            yield
-        finally:
-            admission_semaphore.release()
-
     def _decode_single_upload(upload: UploadFile) -> np.ndarray:
-        with _acquire_admission():
-            raw_bytes = _read_bounded_upload(upload, metrics=metrics)
-            return _decode_image_bgr(raw_bytes, metrics=metrics)
+        raw_bytes = _read_bounded_upload(upload, metrics=metrics)
+        return _decode_image_bgr(raw_bytes, metrics=metrics)
 
     def _finalize_detect_response(
         request: Request,
@@ -1695,10 +1712,9 @@ def create_app(
             engine = _get_engine()
             t_req = time.perf_counter()
             safe_name = sanitize_filename(file.filename, fallback="image.bin")
-            with _acquire_admission():
-                raw_bytes = _read_bounded_upload(file, metrics=metrics)
-                image_bgr = _decode_image_bgr(raw_bytes, metrics=metrics)
-                result = engine.predict_bgr(image_bgr, conf_thres=conf_thres, iou_thres=iou_thres)
+            raw_bytes = _read_bounded_upload(file, metrics=metrics)
+            image_bgr = _decode_image_bgr(raw_bytes, metrics=metrics)
+            result = engine.predict_bgr(image_bgr, conf_thres=conf_thres, iou_thres=iou_thres)
             return _finalize_detect_response(request, result, safe_name, t_req)
 
     @application.post(
@@ -1730,33 +1746,32 @@ def create_app(
         safe_names: list[str] = []
         total_pixels = 0
 
-        with _acquire_admission():
-            # Pass 1: Read uploads, validate headers, and enforce cumulative pixel cap BEFORE decoding.
-            for idx, upload in enumerate(files):
-                safe_names.append(sanitize_filename(upload.filename, fallback=f"image_{idx}.bin"))
-                raw_bytes = _read_bounded_upload(upload, metrics=metrics)
-                hdr_w, hdr_h = _validate_and_measure_image_header(raw_bytes, metrics=metrics)
-                total_pixels += hdr_w * hdr_h
-                if total_pixels > MAX_BATCH_IMAGE_PIXELS:
-                    metrics.record_rejected("payload_too_large")
-                    raise HTTPException(
-                        status_code=HTTP_413_STATUS,
-                        detail=(
-                            f"Aggregate batch pixel count {total_pixels} exceeds maximum allowed "
-                            f"{MAX_BATCH_IMAGE_PIXELS} pixels."
-                        ),
-                    )
-                raw_payloads.append(raw_bytes)
+        # Pass 1: Read uploads, validate headers, and enforce cumulative pixel cap BEFORE decoding.
+        for idx, upload in enumerate(files):
+            safe_names.append(sanitize_filename(upload.filename, fallback=f"image_{idx}.bin"))
+            raw_bytes = _read_bounded_upload(upload, metrics=metrics)
+            hdr_w, hdr_h = _validate_and_measure_image_header(raw_bytes, metrics=metrics)
+            total_pixels += hdr_w * hdr_h
+            if total_pixels > MAX_BATCH_IMAGE_PIXELS:
+                metrics.record_rejected("payload_too_large")
+                raise HTTPException(
+                    status_code=HTTP_413_STATUS,
+                    detail=(
+                        f"Aggregate batch pixel count {total_pixels} exceeds maximum allowed "
+                        f"{MAX_BATCH_IMAGE_PIXELS} pixels."
+                    ),
+                )
+            raw_payloads.append(raw_bytes)
 
-            # Pass 2: Decode only after entire batch passes budget checks.
-            images_bgr = [
-                _decode_image_bgr(raw_bytes, metrics=metrics, skip_header_validation=True)
-                for raw_bytes in raw_payloads
-            ]
+        # Pass 2: Decode only after entire batch passes budget checks.
+        images_bgr = [
+            _decode_image_bgr(raw_bytes, metrics=metrics, skip_header_validation=True)
+            for raw_bytes in raw_payloads
+        ]
 
-            batch_pred = engine.predict_batch_bgr(
-                images_bgr, conf_thres=conf_thres, iou_thres=iou_thres
-            )
+        batch_pred = engine.predict_batch_bgr(
+            images_bgr, conf_thres=conf_thres, iou_thres=iou_thres
+        )
         results = [
             BatchItemResult(filename=name, **item)
             for name, item in zip(safe_names, batch_pred["items"], strict=True)
@@ -1799,15 +1814,17 @@ def create_app(
 
     # Stack middleware: SecurityAndCorrelation is outermost so even 401/413/429/500/503 carry headers + X-Request-ID.
     application.add_middleware(
-        _EarlyContentLengthGuardMiddleware,
+        _PreBodySecurityGuardMiddleware,
         metrics=metrics,
         rate_limiter=limiter,
+        max_in_flight=max_in_flight,
+        admission_timeout=admission_timeout,
     )
     application.add_middleware(_SecurityAndCorrelationMiddleware, metrics=metrics)
     application.state.rate_limiter = limiter
     application.state.metrics = metrics
     application.state.engine_state = state
-    application.state.admission_semaphore = admission_semaphore
+    application.state.max_in_flight_requests = max_in_flight
     application.state.dynamic_batcher = dynamic_batcher
     return application
 

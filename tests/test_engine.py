@@ -2028,8 +2028,8 @@ def test_sqnr_sensitivity_and_manifest_calib_sha256_verification(
 
 
 def test_paired_bootstrap_ci_and_val2017_stratified_loader(tmp_path: Path) -> None:
-    """Verify vectorized 1000-resample paired bootstrap CI + p-value and stratified val2017 loader."""
-    # Identical models -> zero delta, zero CI width, p=1.0
+    """Verify vectorized 1000-resample paired bootstrap 95% percentile CI and stratified val2017 loader."""
+    # Identical models -> zero delta, zero CI width, and no hypothesis-test p_value field
     perfect_tp = np.ones((1, 10), dtype=bool)
     missed_tp = np.zeros((1, 10), dtype=bool)
     base_matches = [
@@ -2044,9 +2044,9 @@ def test_paired_bootstrap_ci_and_val2017_stratified_loader(tmp_path: Path) -> No
     same_boot = paired_bootstrap_from_per_image_matches(base_matches, base_matches, n_resamples=200, seed=7)
     assert same_boot["map50"]["delta_pp"] == 0.0
     assert same_boot["map50"]["ci95_low_pp"] == 0.0 and same_boot["map50"]["ci95_high_pp"] == 0.0
-    assert same_boot["map50"]["p_value"] == 1.0
+    assert "p_value" not in same_boot["map50"]
 
-    # Degraded candidate (misses half of images) -> strictly negative CI and significant p-value
+    # Degraded candidate (misses half of images) -> strictly negative CI
     degraded_matches = [
         {
             "tp": (missed_tp if i % 2 == 0 else perfect_tp).copy(),
@@ -2059,7 +2059,7 @@ def test_paired_bootstrap_ci_and_val2017_stratified_loader(tmp_path: Path) -> No
     deg_boot = paired_bootstrap_from_per_image_matches(base_matches, degraded_matches, n_resamples=200, seed=7)
     assert deg_boot["map50"]["delta_pp"] < -20.0
     assert deg_boot["map50"]["ci95_high_pp"] < 0.0
-    assert deg_boot["map50"]["p_value"] < 0.05
+    assert "p_value" not in deg_boot["map50"]
 
     # Cached pycocotools COCOeval.evalImgs bootstrap path
     eval_base = [
@@ -2074,7 +2074,8 @@ def test_paired_bootstrap_ci_and_val2017_stratified_loader(tmp_path: Path) -> No
         eval_base, eval_cand, img_ids=[100 + i for i in range(10)], cat_ids=[1], n_resamples=200, seed=11
     )
     assert coco_boot["map50"]["delta_pp"] < -40.0
-    assert coco_boot["map50_95"]["p_value"] < 0.05
+    assert coco_boot["map50_95"]["ci95_high_pp"] < 0.0
+    assert "p_value" not in coco_boot["map50_95"]
 
     # Multi-category 4-areaRng packing (official pycocotools layout) must index areaRng=0 cleanly per class
     multi_cat_base = eval_base + ([None] * 30) + eval_base + ([None] * 30)
@@ -2153,4 +2154,171 @@ def test_ort_profiler_cold_frame_exclusion_openvino_detect_and_pareto_svg_labels
             label_y[elem.text] = float(elem.attrib["y"])
     assert len(label_y) == 3
     assert abs(label_y["PyTorch FP32"] - label_y["ONNX FP32"]) >= 28.0
+
+
+def test_pre_multipart_admission_semaphore_503_before_receive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Admission semaphore bounds POST /detect and POST /detect/batch BEFORE ASGI receive() spools body."""
+    from src.app import _PreBodySecurityGuardMiddleware
+
+    monkeypatch.setenv("EDGEVISION_ALLOW_UNAUTHENTICATED", "1")
+    metrics = PrometheusMetrics()
+
+    async def _exercise() -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _slow_app(scope: dict[str, object], receive: object, send: object) -> None:
+            _ = receive
+            entered.set()
+            await release.wait()
+            await send({"type": "http.response.start", "status": 200, "headers": []})  # type: ignore[operator]
+            await send({"type": "http.response.body", "body": b'{"ok":true}'})  # type: ignore[operator]
+
+        guard = _PreBodySecurityGuardMiddleware(
+            _slow_app,
+            metrics=metrics,
+            max_in_flight=1,
+            admission_timeout=0.05,
+        )
+
+        async def _call_guard(path: str) -> tuple[int, bytes, int]:
+            receive_calls = 0
+            status_code = 0
+            body_chunks: list[bytes] = []
+
+            async def _receive() -> dict[str, object]:
+                nonlocal receive_calls
+                receive_calls += 1
+                return {"type": "http.request", "body": b"part", "more_body": False}
+
+            async def _send(msg: dict[str, object]) -> None:
+                nonlocal status_code
+                if msg["type"] == "http.response.start":
+                    status_code = int(msg["status"])  # type: ignore[call-overload]
+                elif msg["type"] == "http.response.body":
+                    body_chunks.append(bytes(msg.get("body", b"")))  # type: ignore[arg-type]
+
+            scope = {
+                "type": "http",
+                "method": "POST",
+                "path": path,
+                "headers": [],
+                "client": ("127.0.0.1", 12345),
+            }
+            await guard(scope, _receive, _send)
+            return status_code, b"".join(body_chunks), receive_calls
+
+        first_task = asyncio.create_task(_call_guard("/detect"))
+        await entered.wait()
+
+        # Both /detect and /detect/batch must return 503 BEFORE calling ASGI receive()
+        code_single, body_single, rx_single = await _call_guard("/detect")
+        assert code_single == 503
+        assert rx_single == 0
+        assert b"admission limit reached" in body_single
+
+        code_batch, body_batch, rx_batch = await _call_guard("/detect/batch")
+        assert code_batch == 503
+        assert rx_batch == 0
+        assert b"admission limit reached" in body_batch
+
+        release.set()
+        code_first, _, _ = await first_task
+        assert code_first == 200
+        assert 'reason="admission_full"' in metrics.render_prometheus()
+
+        # After slot releases, next request succeeds cleanly
+        entered.clear()
+        code_next, _, _ = await _call_guard("/detect")
+        assert code_next == 200
+
+    asyncio.run(_exercise())
+
+
+def test_manifest_weights_sha256_verification(tmp_path: Path) -> None:
+    """write_quant_manifest records weights_sha256 and verify_quant_manifest checks .pt integrity."""
+    from src.export_onnx import QuantFormat, compute_file_sha256, write_quant_manifest
+
+    weights_file = tmp_path / "yolov8n.pt"
+    weights_file.write_bytes(b"pt-weights-v1")
+    fp32_file = tmp_path / "yolov8n_fp32.onnx"
+    fp32_file.write_bytes(b"onnx-fp32-bytes")
+    int8_file = tmp_path / "yolov8n_int8.onnx"
+    int8_file.write_bytes(b"onnx-int8-bytes")
+    calib_img = tmp_path / "0001.jpg"
+    calib_img.write_bytes(b"jpg-bytes")
+
+    manifest_path = write_quant_manifest(
+        int8_file,
+        fp32_model_path=fp32_file,
+        weights=weights_file,
+        calib_images=[calib_img],
+        per_channel=True,
+        quant_format=QuantFormat.QDQ,
+        calib_method="minmax",
+    )
+    saved = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert saved["weights_sha256"] == compute_file_sha256(weights_file)
+
+    assert (
+        verify_quant_manifest(
+            int8_file,
+            fp32_path=fp32_file,
+            weights_path=weights_file,
+            num_calib=1,
+            per_channel=True,
+            quant_format="qdq",
+            calib_method="minmax",
+            calib_images=[calib_img],
+        )
+        is not None
+    )
+
+    weights_file.write_bytes(b"pt-weights-v2-tampered")
+    assert (
+        verify_quant_manifest(
+            int8_file,
+            fp32_path=fp32_file,
+            weights_path=weights_file,
+            num_calib=1,
+            per_channel=True,
+            quant_format="qdq",
+            calib_method="minmax",
+            calib_images=[calib_img],
+        )
+        is None
+    )
+    assert (
+        verify_quant_manifest(
+            int8_file,
+            fp32_path=fp32_file,
+            weights_path=tmp_path / "missing.pt",
+            num_calib=1,
+            per_channel=True,
+            quant_format="qdq",
+        )
+        is None
+    )
+
+
+def test_demo_preview_gen_guard_and_no_bootstrap_pvalue_claims() -> None:
+    """Verify demo.html previewGen race guard and removal of null-hypothesis bootstrap p-value claims."""
+    repo_root = Path(__file__).resolve().parent.parent
+    demo_html = (repo_root / "src/static/demo.html").read_text(encoding="utf-8")
+    assert "let previewGen = 0;" in demo_html
+    assert "const myPreviewGen = ++previewGen;" in demo_html
+    assert "if (myPreviewGen !== previewGen) return;" in demo_html
+
+    for doc_name in ("README.md", "benchmarks/results.md"):
+        doc_text = (repo_root / doc_name).read_text(encoding="utf-8")
+        assert "stratified `val2017` subset" in doc_text
+        assert "two-sided `p =" not in doc_text
+        assert "Bootstrap Percentile CI" in doc_text
+
+    res_json = json.loads((repo_root / "benchmarks/results.json").read_text(encoding="utf-8"))
+    assert "p_value" not in res_json["paired_bootstrap"]["map50"]
+    assert "p_value" not in res_json["paired_bootstrap"]["map50_95"]
+
 

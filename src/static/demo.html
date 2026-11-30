@@ -482,6 +482,7 @@
       let debounceTimer = null;
       let activeController = null;
       let requestGen = 0;
+      let previewGen = 0;
 
       function classColor(classId) {
         return PALETTE[Math.abs(Number(classId) || 0) % PALETTE.length];
@@ -634,6 +635,7 @@
 
       function handleFile(file) {
         if (!file) return;
+        const myPreviewGen = ++previewGen;
         selectedFile = file;
         fileLabel.textContent = `${file.name} (${(file.size / 1024).toFixed(1)} KiB)`;
         runBtn.disabled = false;
@@ -642,6 +644,7 @@
         const img = new Image();
         img.onload = () => {
           URL.revokeObjectURL(objectUrl);
+          if (myPreviewGen !== previewGen) return;
           loadedImage = img;
           emptyStage.style.display = "none";
           drawScene([]);
@@ -649,6 +652,7 @@
         };
         img.onerror = () => {
           URL.revokeObjectURL(objectUrl);
+          if (myPreviewGen !== previewGen) return;
           showError("Could not preview selected file in browser; sending to API.");
           runInference();
         };

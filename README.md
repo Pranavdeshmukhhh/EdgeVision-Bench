@@ -69,9 +69,9 @@ flowchart LR
 | **OpenVINO FP32** | 12.24 | 393.13 | 39.38 ± 5.54 | 37.90 | 49.55 | 25.39 | 1.49x | 0.5326 | 0.3890 | 0.6268 | 0.4735 |
 
 * **FP32 Tensor Parity:** PyTorch FP32 and ONNX FP32 match to `max_abs_diff = 1.538e-02`, `mean_abs_diff = 1.742e-06` (`TP/FP/FN = 2180 / 980 / 2724` vs Static INT8 `2134 / 924 / 2770` at `conf=0.25, nms_iou=0.45, GT IoU>=0.50`).
-* **Paired Image-Level Bootstrap (`N=500`, `1,000` resamples, `seed=42`, cached `COCOeval.evalImgs`):**
-  * `ΔmAP@50 = -1.31 pp` (95% CI: `[-2.02, -0.63] pp`, two-sided `p = 0.0020`)
-  * `ΔmAP@50:95 = -1.30 pp` (95% CI: `[-1.91, -0.72] pp`, two-sided `p = 0.0020`)
+* **Paired Image-Level Bootstrap (`N=500` stratified `val2017` subset, `1,000` resamples, `seed=42`, cached `COCOeval.evalImgs`):**
+  * `ΔmAP@50 = -1.31 pp` (95% Bootstrap Percentile CI: `[-2.02, -0.63] pp`)
+  * `ΔmAP@50:95 = -1.30 pp` (95% Bootstrap Percentile CI: `[-1.91, -0.72] pp`)
 * **Top 5 Slowest ONNX INT8 Operators (5 Warm Profiled Frames, Cold Warmup Excluded):** `QLinearConv` (`11.16 ms`, `30.27%`), `DequantizeLinear` (`7.41 ms`, `20.12%`), `Softmax` (`3.33 ms`, `9.03%`), `Mul` (`2.83 ms`, `7.67%`), `QuantizeLinear` (`2.82 ms`, `7.66%`).
 
 ### 4-Way Quantization Ablation (`num_calib=64`, Unseen `val2017`, `pycocotools`)

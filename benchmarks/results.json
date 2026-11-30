@@ -2831,14 +2831,12 @@
     "map50": {
       "delta_pp": -1.311,
       "ci95_low_pp": -2.015,
-      "ci95_high_pp": -0.63,
-      "p_value": 0.002
+      "ci95_high_pp": -0.63
     },
     "map50_95": {
       "delta_pp": -1.296,
       "ci95_low_pp": -1.911,
-      "ci95_high_pp": -0.724,
-      "p_value": 0.002
+      "ci95_high_pp": -0.724
     }
   },
   "sqnr_sensitivity": {

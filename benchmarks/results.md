@@ -90,9 +90,9 @@ Generated (UTC): `2026-11-30T15:46:15.678632+00:00` | Git Commit: `cb58315566e2b
 | **FP (`conf>=0.25, nms=0.45, IoU>=0.50`)** | 980 (PT: 980) | 924 | -56 boxes | -5.71% |
 | **FN (`conf>=0.25, nms=0.45, IoU>=0.50`)** | 2724 (PT: 2724) | 2770 | +46 boxes | +1.69% |
 
-* **Paired Image-Level Bootstrap (`N=500`, `1000` resamples, seed=`42`):**
-  * `ΔmAP@50 = -1.31 pp` (95% CI: `[-2.02, -0.63] pp`, two-sided `p = 0.0020`)
-  * `ΔmAP@50:95 = -1.30 pp` (95% CI: `[-1.91, -0.72] pp`, two-sided `p = 0.0020`)
+* **Paired Image-Level Bootstrap (`N=500` stratified `val2017` subset, `1000` resamples, seed=`42`):**
+  * `ΔmAP@50 = -1.31 pp` (95% Bootstrap Percentile CI: `[-2.02, -0.63] pp`)
+  * `ΔmAP@50:95 = -1.30 pp` (95% Bootstrap Percentile CI: `[-1.91, -0.72] pp`)
 
 ### Per-Class AP Breakdown (Top 15 Active Classes by Ground-Truth Instance Count)
 

@@ -296,6 +296,7 @@ def verify_quant_manifest(
     per_channel: bool,
     quant_format: str = "qdq",
     fp32_path: Path | None = None,
+    weights_path: Path | None = None,
     calib_method: str | None = None,
     calib_images: Sequence[Path] | None = None,
 ) -> dict[str, Any] | None:
@@ -310,6 +311,11 @@ def verify_quant_manifest(
         if not fp32_path.is_file():
             return None
         if manifest.get("fp32_sha256") != compute_file_sha256(fp32_path):
+            return None
+    if weights_path is not None:
+        if not weights_path.is_file():
+            return None
+        if manifest.get("weights_sha256") != compute_file_sha256(weights_path):
             return None
     if manifest.get("num_calib") != num_calib:
         return None
@@ -926,14 +932,10 @@ def _run_paired_bootstrap(
 
     def _summarize(obs_pp: float, boot_pp: np.ndarray) -> dict[str, float]:
         ci_low, ci_high = (float(x) for x in np.percentile(boot_pp, [2.5, 97.5]))
-        p_pos = (float(np.sum(boot_pp >= 0.0)) + 1.0) / (n_resamples + 1.0)
-        p_neg = (float(np.sum(boot_pp <= 0.0)) + 1.0) / (n_resamples + 1.0)
-        two_sided_p = min(1.0, 2.0 * min(p_pos, p_neg))
         return {
             "delta_pp": round(obs_pp, 3),
             "ci95_low_pp": round(ci_low, 3),
             "ci95_high_pp": round(ci_high, 3),
-            "p_value": round(two_sided_p, 4),
         }
 
     return {
@@ -987,7 +989,7 @@ def paired_bootstrap_from_per_image_matches(
     n_resamples: int = 1000,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Run 1,000-resample paired bootstrap 95% CI + p-value from per-image DetMetrics records."""
+    """Run 1,000-resample paired bootstrap 95% percentile CI from per-image DetMetrics records."""
     if len(matches_base) != len(matches_cand):
         raise ValueError("matches_base and matches_cand must match in length")
     return _run_paired_bootstrap(
@@ -1066,7 +1068,7 @@ def paired_bootstrap_coco_eval_imgs(
     n_resamples: int = 1000,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Run cached COCOeval.evalImgs 1,000-resample paired image-level bootstrap 95% CI + p-value."""
+    """Run cached COCOeval.evalImgs 1,000-resample paired image-level bootstrap 95% percentile CI."""
     return _run_paired_bootstrap(
         _build_tables_from_coco_eval_imgs(eval_imgs_base, img_ids, cat_ids),
         _build_tables_from_coco_eval_imgs(eval_imgs_cand, img_ids, cat_ids),
@@ -1660,9 +1662,12 @@ def run_benchmark(
     if len(calib_paths) < num_calib:
         raise ValueError(f"Expected >= {num_calib} calibration images in {images_dir}, found {len(calib_paths)}")
 
+    weights_file = Path(weights)
+    resolved_weights_path = weights_file if weights_file.is_file() else None
     manifest = verify_quant_manifest(
         int8_path,
         fp32_path=fp32_path,
+        weights_path=resolved_weights_path,
         num_calib=num_calib,
         per_channel=per_channel,
         quant_format="qdq",
@@ -1689,6 +1694,7 @@ def run_benchmark(
         manifest = verify_quant_manifest(
             int8_path,
             fp32_path=fp32_path,
+            weights_path=weights_file if weights_file.is_file() else None,
             num_calib=num_calib,
             per_channel=per_channel,
             quant_format="qdq",
@@ -2199,10 +2205,15 @@ def render_results_markdown(data: dict[str, Any]) -> str:
     boot_m50 = boot.get("map50", {})
     boot_m5095 = boot.get("map50_95", {})
     if boot_m50 and boot_m5095:
+        boot_note = (
+            "stratified `val2017` subset"
+            if ds.get("source") == "val2017"
+            else f"`{ds.get('short_label', 'eval')}` split"
+        )
         boot_summary = (
-            f"* **Paired Image-Level Bootstrap (`N={boot['n_images']}`, `{boot['n_resamples']}` resamples, seed=`{boot['seed']}`):**\n"
-            f"  * `ΔmAP@50 = {boot_m50['delta_pp']:+.2f} pp` (95% CI: `[{boot_m50['ci95_low_pp']:+.2f}, {boot_m50['ci95_high_pp']:+.2f}] pp`, two-sided `p = {boot_m50['p_value']:.4f}`)\n"
-            f"  * `ΔmAP@50:95 = {boot_m5095['delta_pp']:+.2f} pp` (95% CI: `[{boot_m5095['ci95_low_pp']:+.2f}, {boot_m5095['ci95_high_pp']:+.2f}] pp`, two-sided `p = {boot_m5095['p_value']:.4f}`)"
+            f"* **Paired Image-Level Bootstrap (`N={boot['n_images']}` {boot_note}, `{boot['n_resamples']}` resamples, seed=`{boot['seed']}`):**\n"
+            f"  * `ΔmAP@50 = {boot_m50['delta_pp']:+.2f} pp` (95% Bootstrap Percentile CI: `[{boot_m50['ci95_low_pp']:+.2f}, {boot_m50['ci95_high_pp']:+.2f}] pp`)\n"
+            f"  * `ΔmAP@50:95 = {boot_m5095['delta_pp']:+.2f} pp` (95% Bootstrap Percentile CI: `[{boot_m5095['ci95_low_pp']:+.2f}, {boot_m5095['ci95_high_pp']:+.2f}] pp`)"
         )
     else:
         boot_summary = "* **Paired Image-Level Bootstrap:** N/A"

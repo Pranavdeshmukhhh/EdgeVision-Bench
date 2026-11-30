@@ -160,10 +160,12 @@ def write_quant_manifest(
     else:
         resolved_calib_sha = ""
 
+    weights_file = Path(weights)
     payload: dict[str, Any] = {
         "model_sha256": compute_file_sha256(int8_output_path),
         "fp32_sha256": compute_file_sha256(fp32_model_path) if fp32_model_path.is_file() else "",
         "weights": str(weights),
+        "weights_sha256": compute_file_sha256(weights_file) if weights_file.is_file() else "",
         "num_calib": int(num_calib) if num_calib is not None else len(calib_names),
         "calib_method": calib_method.lower(),
         "calib_sha256": resolved_calib_sha,
