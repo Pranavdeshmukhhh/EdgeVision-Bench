@@ -1,6 +1,6 @@
 {
   "environment": {
-    "timestamp_utc": "2026-11-30T15:08:06.253665+00:00",
+    "timestamp_utc": "2026-11-30T15:46:15.678632+00:00",
     "os": "Windows 11 (10.0.26300)",
     "cpu": "Intel64 Family 6 Model 170 Stepping 4, GenuineIntel",
     "logical_cores": 18,
@@ -10,10 +10,10 @@
     "onnx_version": "1.23.2",
     "opencv_version": "5.1.0",
     "numpy_version": "2.5.3",
-    "peak_rss_mb": 1601.93
+    "peak_rss_mb": 7497.43
   },
   "provenance": {
-    "git_commit": "f01c9a0ce0d5bbd0cc80f06b9b4944fad38a225a",
+    "git_commit": "cb58315566e2b0d580e544344f914cf121fa96dc",
     "fp32_sha256": "c7b6ac635af246e630ae931aa64458fab1eed000c94fe68bdc949e418092b3a5",
     "int8_sha256": "95afd3b0760a842912e03a5dc39c132592e69c6937893712ee1b344e1a733325",
     "manifest_path": "models/yolov8n_int8_static.manifest.json",
@@ -32,55 +32,56 @@
     "pytorch_num_threads": 4,
     "imgsz": 640,
     "warmup_iterations": 10,
-    "trials": 5,
+    "trials": 3,
     "seed": 42,
-    "preprocess_mean_ms": 3.379,
+    "preprocess_mean_ms": 7.26,
     "trial_backend_orders": [
       [
+        "OpenVINO FP32",
         "ONNX Static INT8",
         "ONNX FP32",
         "PyTorch FP32"
       ],
       [
         "PyTorch FP32",
+        "OpenVINO FP32",
         "ONNX FP32",
         "ONNX Static INT8"
       ],
       [
         "ONNX FP32",
-        "PyTorch FP32",
-        "ONNX Static INT8"
-      ],
-      [
         "ONNX Static INT8",
         "PyTorch FP32",
-        "ONNX FP32"
-      ],
-      [
-        "PyTorch FP32",
-        "ONNX Static INT8",
-        "ONNX FP32"
+        "OpenVINO FP32"
       ]
     ],
     "openvino": {
-      "enabled": false,
-      "status": "skipped (not installed)"
+      "enabled": true,
+      "status": "active",
+      "mode": "native openvino.Core",
+      "device": "CPU",
+      "shape": [
+        1,
+        3,
+        640,
+        640
+      ]
     }
   },
   "dataset": {
-    "name": "COCO128 (Ultralytics train2017 128-image smoke subset)",
-    "short_label": "COCO128 [64:]",
-    "source": "coco128",
-    "total_dataset_images": 128,
+    "name": "COCO val2017 (500-image stratified unseen split)",
+    "short_label": "COCO val2017",
+    "source": "val2017",
+    "total_dataset_images": 5000,
     "disjoint_split": true,
     "calibration_images": 64,
-    "calibration_slice": "[:64]",
-    "evaluation_slice": "[64:]",
-    "images_evaluated": 64,
-    "foreground_images": 63,
-    "background_no_object_images": 1,
-    "unique_gt_instances": 387,
-    "active_coco_classes": 57,
+    "calibration_slice": "coco128[:64]",
+    "evaluation_slice": "val2017 stratified (N=500, seed=42)",
+    "images_evaluated": 500,
+    "foreground_images": 500,
+    "background_no_object_images": 0,
+    "unique_gt_instances": 4904,
+    "active_coco_classes": 80,
     "total_coco_classes": 80
   },
   "graph_verification": {
@@ -103,1520 +104,2741 @@
       "per_channel_conv_scales": 63
     },
     "fp32_tensor_parity": {
-      "max_abs_diff": 0.00750732421875,
-      "mean_abs_diff": 1.7979349760111063e-06
+      "max_abs_diff": 0.015380859375,
+      "mean_abs_diff": 1.742362572485945e-06
     },
     "nan_inf_detected": false
   },
   "backends": {
     "PyTorch FP32": {
       "model_size_mb": 12.02,
-      "isolated_peak_rss_mb": 367.77,
-      "rss_delta_mb": 12.17,
-      "mean_ms": 61.96,
-      "std_ms": 11.08,
-      "trial_mean_std_ms": 4.08,
-      "median_ms": 59.83,
-      "p95_ms": 78.14,
-      "fps": 16.14,
+      "isolated_peak_rss_mb": 367.27,
+      "rss_delta_mb": 44.3,
+      "mean_ms": 58.82,
+      "std_ms": 10.47,
+      "trial_mean_std_ms": 3.57,
+      "median_ms": 56.51,
+      "p95_ms": 74.0,
+      "fps": 17.0,
       "speedup_vs_pytorch_fp32": 1.0,
       "trial_means_ms": [
-        56.67,
-        64.46,
-        58.52,
-        65.78,
-        64.39
+        56.75,
+        56.77,
+        62.95
       ],
-      "map50": 0.6096,
-      "map50_95": 0.4613,
-      "precision": 0.7827,
-      "recall": 0.5042,
+      "map50": 0.5326,
+      "map50_95": 0.389,
+      "precision": 0.6268,
+      "recall": 0.4735,
       "operating_point": {
         "conf_thres": 0.25,
         "iou_thres": 0.5,
-        "true_positives": 202,
-        "false_positives": 57,
-        "false_negatives": 185,
-        "precision_at_op": 0.7799,
-        "recall_at_op": 0.522,
-        "f1_at_op": 0.6254,
+        "true_positives": 2180,
+        "false_positives": 980,
+        "false_negatives": 2724,
+        "precision_at_op": 0.6899,
+        "recall_at_op": 0.4445,
+        "f1_at_op": 0.5407,
         "nms_iou_thres": 0.45
       },
-      "postprocess_mean_ms": 3.444,
+      "postprocess_mean_ms": 12.369,
       "per_class_ap": [
         {
           "class_id": 0,
           "coco_category_id": 1,
           "class_name": "person",
-          "gt_instances": 115,
-          "ap50": 0.7889,
-          "ap50_95": 0.5978
+          "gt_instances": 1167,
+          "ap50": 0.7425,
+          "ap50_95": 0.5084
         },
         {
           "class_id": 1,
           "coco_category_id": 2,
           "class_name": "bicycle",
-          "gt_instances": 5,
-          "ap50": 0.3234,
-          "ap50_95": 0.1304
+          "gt_instances": 44,
+          "ap50": 0.3676,
+          "ap50_95": 0.2422
         },
         {
           "class_id": 2,
           "coco_category_id": 3,
           "class_name": "car",
-          "gt_instances": 17,
-          "ap50": 0.1213,
-          "ap50_95": 0.0827
+          "gt_instances": 144,
+          "ap50": 0.528,
+          "ap50_95": 0.3467
         },
         {
           "class_id": 3,
           "coco_category_id": 4,
           "class_name": "motorcycle",
-          "gt_instances": 2,
-          "ap50": 1.0,
-          "ap50_95": 0.9252
+          "gt_instances": 46,
+          "ap50": 0.5221,
+          "ap50_95": 0.2979
         },
         {
           "class_id": 4,
           "coco_category_id": 5,
           "class_name": "airplane",
-          "gt_instances": 3,
-          "ap50": 1.0,
-          "ap50_95": 0.699
+          "gt_instances": 8,
+          "ap50": 0.9743,
+          "ap50_95": 0.8302
         },
         {
           "class_id": 5,
           "coco_category_id": 6,
           "class_name": "bus",
-          "gt_instances": 6,
-          "ap50": 0.6634,
-          "ap50_95": 0.6307
+          "gt_instances": 12,
+          "ap50": 0.8456,
+          "ap50_95": 0.7582
+        },
+        {
+          "class_id": 6,
+          "coco_category_id": 7,
+          "class_name": "train",
+          "gt_instances": 11,
+          "ap50": 0.8353,
+          "ap50_95": 0.691
         },
         {
           "class_id": 7,
           "coco_category_id": 8,
           "class_name": "truck",
-          "gt_instances": 3,
-          "ap50": 0.0,
-          "ap50_95": 0.0
+          "gt_instances": 41,
+          "ap50": 0.5265,
+          "ap50_95": 0.4067
         },
         {
           "class_id": 8,
           "coco_category_id": 9,
           "class_name": "boat",
-          "gt_instances": 6,
-          "ap50": 0.3558,
-          "ap50_95": 0.159
+          "gt_instances": 32,
+          "ap50": 0.4408,
+          "ap50_95": 0.2662
         },
         {
           "class_id": 9,
           "coco_category_id": 10,
           "class_name": "traffic light",
-          "gt_instances": 2,
-          "ap50": 0.0,
-          "ap50_95": 0.0
+          "gt_instances": 40,
+          "ap50": 0.4834,
+          "ap50_95": 0.2788
+        },
+        {
+          "class_id": 10,
+          "coco_category_id": 11,
+          "class_name": "fire hydrant",
+          "gt_instances": 9,
+          "ap50": 0.5596,
+          "ap50_95": 0.4785
+        },
+        {
+          "class_id": 11,
+          "coco_category_id": 13,
+          "class_name": "stop sign",
+          "gt_instances": 10,
+          "ap50": 0.6667,
+          "ap50_95": 0.6314
+        },
+        {
+          "class_id": 12,
+          "coco_category_id": 14,
+          "class_name": "parking meter",
+          "gt_instances": 9,
+          "ap50": 0.7083,
+          "ap50_95": 0.6144
         },
         {
           "class_id": 13,
           "coco_category_id": 15,
           "class_name": "bench",
-          "gt_instances": 2,
-          "ap50": 0.505,
-          "ap50_95": 0.4545
+          "gt_instances": 45,
+          "ap50": 0.1526,
+          "ap50_95": 0.1102
         },
         {
           "class_id": 14,
           "coco_category_id": 16,
           "class_name": "bird",
-          "gt_instances": 8,
-          "ap50": 1.0,
-          "ap50_95": 0.6328
+          "gt_instances": 21,
+          "ap50": 0.4696,
+          "ap50_95": 0.366
         },
         {
           "class_id": 15,
           "coco_category_id": 17,
           "class_name": "cat",
-          "gt_instances": 4,
-          "ap50": 1.0,
-          "ap50_95": 0.9064
+          "gt_instances": 15,
+          "ap50": 0.8986,
+          "ap50_95": 0.6675
         },
         {
           "class_id": 16,
           "coco_category_id": 18,
           "class_name": "dog",
-          "gt_instances": 4,
-          "ap50": 0.8556,
-          "ap50_95": 0.5207
+          "gt_instances": 31,
+          "ap50": 0.5683,
+          "ap50_95": 0.4793
+        },
+        {
+          "class_id": 17,
+          "coco_category_id": 19,
+          "class_name": "horse",
+          "gt_instances": 35,
+          "ap50": 0.5751,
+          "ap50_95": 0.3607
+        },
+        {
+          "class_id": 18,
+          "coco_category_id": 20,
+          "class_name": "sheep",
+          "gt_instances": 36,
+          "ap50": 0.6695,
+          "ap50_95": 0.5254
+        },
+        {
+          "class_id": 19,
+          "coco_category_id": 21,
+          "class_name": "cow",
+          "gt_instances": 25,
+          "ap50": 0.4875,
+          "ap50_95": 0.3903
         },
         {
           "class_id": 20,
           "coco_category_id": 22,
           "class_name": "elephant",
-          "gt_instances": 7,
-          "ap50": 1.0,
-          "ap50_95": 0.752
+          "gt_instances": 16,
+          "ap50": 0.6913,
+          "ap50_95": 0.4994
         },
         {
           "class_id": 21,
           "coco_category_id": 23,
           "class_name": "bear",
-          "gt_instances": 1,
+          "gt_instances": 8,
           "ap50": 1.0,
-          "ap50_95": 1.0
+          "ap50_95": 0.9243
+        },
+        {
+          "class_id": 22,
+          "coco_category_id": 24,
+          "class_name": "zebra",
+          "gt_instances": 18,
+          "ap50": 0.964,
+          "ap50_95": 0.8025
+        },
+        {
+          "class_id": 23,
+          "coco_category_id": 25,
+          "class_name": "giraffe",
+          "gt_instances": 17,
+          "ap50": 0.978,
+          "ap50_95": 0.8496
         },
         {
           "class_id": 24,
           "coco_category_id": 27,
           "class_name": "backpack",
-          "gt_instances": 2,
-          "ap50": 0.5151,
-          "ap50_95": 0.1965
+          "gt_instances": 57,
+          "ap50": 0.2617,
+          "ap50_95": 0.1081
+        },
+        {
+          "class_id": 25,
+          "coco_category_id": 28,
+          "class_name": "umbrella",
+          "gt_instances": 27,
+          "ap50": 0.349,
+          "ap50_95": 0.2415
         },
         {
           "class_id": 26,
           "coco_category_id": 31,
           "class_name": "handbag",
-          "gt_instances": 8,
-          "ap50": 0.3205,
-          "ap50_95": 0.1457
+          "gt_instances": 70,
+          "ap50": 0.2119,
+          "ap50_95": 0.0852
         },
         {
           "class_id": 27,
           "coco_category_id": 32,
           "class_name": "tie",
-          "gt_instances": 4,
-          "ap50": 0.505,
-          "ap50_95": 0.4307
+          "gt_instances": 36,
+          "ap50": 0.2785,
+          "ap50_95": 0.1406
         },
         {
           "class_id": 28,
           "coco_category_id": 33,
           "class_name": "suitcase",
-          "gt_instances": 1,
-          "ap50": 1.0,
-          "ap50_95": 1.0
+          "gt_instances": 51,
+          "ap50": 0.4868,
+          "ap50_95": 0.305
         },
         {
           "class_id": 29,
           "coco_category_id": 34,
           "class_name": "frisbee",
-          "gt_instances": 3,
-          "ap50": 0.6634,
-          "ap50_95": 0.6307
+          "gt_instances": 14,
+          "ap50": 0.7421,
+          "ap50_95": 0.543
         },
         {
           "class_id": 30,
           "coco_category_id": 35,
           "class_name": "skis",
-          "gt_instances": 1,
-          "ap50": 1.0,
-          "ap50_95": 0.5
+          "gt_instances": 15,
+          "ap50": 0.273,
+          "ap50_95": 0.0688
+        },
+        {
+          "class_id": 31,
+          "coco_category_id": 36,
+          "class_name": "snowboard",
+          "gt_instances": 9,
+          "ap50": 0.3726,
+          "ap50_95": 0.2901
         },
         {
           "class_id": 32,
           "coco_category_id": 37,
           "class_name": "sports ball",
-          "gt_instances": 5,
-          "ap50": 0.3555,
-          "ap50_95": 0.1881
+          "gt_instances": 25,
+          "ap50": 0.4403,
+          "ap50_95": 0.2908
         },
         {
           "class_id": 33,
           "coco_category_id": 38,
           "class_name": "kite",
-          "gt_instances": 4,
-          "ap50": 0.4165,
-          "ap50_95": 0.1209
+          "gt_instances": 53,
+          "ap50": 0.5349,
+          "ap50_95": 0.3519
         },
         {
           "class_id": 34,
           "coco_category_id": 39,
           "class_name": "baseball bat",
-          "gt_instances": 2,
-          "ap50": 0.5172,
-          "ap50_95": 0.3042
+          "gt_instances": 15,
+          "ap50": 0.5051,
+          "ap50_95": 0.3304
         },
         {
           "class_id": 35,
           "coco_category_id": 40,
           "class_name": "baseball glove",
-          "gt_instances": 4,
-          "ap50": 0.7525,
-          "ap50_95": 0.5406
+          "gt_instances": 23,
+          "ap50": 0.5912,
+          "ap50_95": 0.3509
         },
         {
           "class_id": 36,
           "coco_category_id": 41,
           "class_name": "skateboard",
-          "gt_instances": 2,
-          "ap50": 1.0,
-          "ap50_95": 0.7505
+          "gt_instances": 9,
+          "ap50": 0.9703,
+          "ap50_95": 0.738
+        },
+        {
+          "class_id": 37,
+          "coco_category_id": 42,
+          "class_name": "surfboard",
+          "gt_instances": 10,
+          "ap50": 0.5186,
+          "ap50_95": 0.3997
         },
         {
           "class_id": 38,
           "coco_category_id": 43,
           "class_name": "tennis racket",
-          "gt_instances": 7,
-          "ap50": 0.5231,
-          "ap50_95": 0.3213
+          "gt_instances": 12,
+          "ap50": 0.6036,
+          "ap50_95": 0.4179
         },
         {
           "class_id": 39,
           "coco_category_id": 44,
           "class_name": "bottle",
-          "gt_instances": 5,
-          "ap50": 0.1792,
-          "ap50_95": 0.1408
+          "gt_instances": 224,
+          "ap50": 0.4254,
+          "ap50_95": 0.2818
         },
         {
           "class_id": 40,
           "coco_category_id": 46,
           "class_name": "wine glass",
-          "gt_instances": 1,
-          "ap50": 1.0,
-          "ap50_95": 0.8
+          "gt_instances": 74,
+          "ap50": 0.3233,
+          "ap50_95": 0.2229
         },
         {
           "class_id": 41,
           "coco_category_id": 47,
           "class_name": "cup",
-          "gt_instances": 6,
-          "ap50": 0.6472,
-          "ap50_95": 0.4919
+          "gt_instances": 196,
+          "ap50": 0.4753,
+          "ap50_95": 0.335
         },
         {
           "class_id": 42,
           "coco_category_id": 48,
           "class_name": "fork",
-          "gt_instances": 1,
-          "ap50": 0.0196,
-          "ap50_95": 0.0098
+          "gt_instances": 50,
+          "ap50": 0.3188,
+          "ap50_95": 0.2235
         },
         {
           "class_id": 43,
           "coco_category_id": 49,
           "class_name": "knife",
-          "gt_instances": 2,
-          "ap50": 0.0,
-          "ap50_95": 0.0
+          "gt_instances": 74,
+          "ap50": 0.1826,
+          "ap50_95": 0.1032
         },
         {
           "class_id": 44,
           "coco_category_id": 50,
           "class_name": "spoon",
-          "gt_instances": 2,
-          "ap50": 1.0,
-          "ap50_95": 0.4222
+          "gt_instances": 69,
+          "ap50": 0.0732,
+          "ap50_95": 0.0403
         },
         {
           "class_id": 45,
           "coco_category_id": 51,
           "class_name": "bowl",
-          "gt_instances": 4,
-          "ap50": 0.7878,
-          "ap50_95": 0.6489
+          "gt_instances": 161,
+          "ap50": 0.5031,
+          "ap50_95": 0.3517
+        },
+        {
+          "class_id": 46,
+          "coco_category_id": 52,
+          "class_name": "banana",
+          "gt_instances": 73,
+          "ap50": 0.4304,
+          "ap50_95": 0.2877
+        },
+        {
+          "class_id": 47,
+          "coco_category_id": 53,
+          "class_name": "apple",
+          "gt_instances": 54,
+          "ap50": 0.2189,
+          "ap50_95": 0.1446
+        },
+        {
+          "class_id": 48,
+          "coco_category_id": 54,
+          "class_name": "sandwich",
+          "gt_instances": 51,
+          "ap50": 0.3683,
+          "ap50_95": 0.2495
+        },
+        {
+          "class_id": 49,
+          "coco_category_id": 55,
+          "class_name": "orange",
+          "gt_instances": 53,
+          "ap50": 0.2952,
+          "ap50_95": 0.1732
         },
         {
           "class_id": 50,
           "coco_category_id": 56,
           "class_name": "broccoli",
-          "gt_instances": 3,
-          "ap50": 0.3728,
-          "ap50_95": 0.3174
+          "gt_instances": 65,
+          "ap50": 0.4639,
+          "ap50_95": 0.2802
         },
         {
           "class_id": 51,
           "coco_category_id": 57,
           "class_name": "carrot",
-          "gt_instances": 10,
-          "ap50": 0.7857,
-          "ap50_95": 0.5914
+          "gt_instances": 65,
+          "ap50": 0.3901,
+          "ap50_95": 0.2605
+        },
+        {
+          "class_id": 52,
+          "coco_category_id": 58,
+          "class_name": "hot dog",
+          "gt_instances": 14,
+          "ap50": 0.5911,
+          "ap50_95": 0.4974
         },
         {
           "class_id": 53,
           "coco_category_id": 59,
           "class_name": "pizza",
-          "gt_instances": 3,
-          "ap50": 1.0,
-          "ap50_95": 0.899
+          "gt_instances": 51,
+          "ap50": 0.5284,
+          "ap50_95": 0.4163
         },
         {
           "class_id": 54,
           "coco_category_id": 60,
           "class_name": "donut",
-          "gt_instances": 14,
-          "ap50": 0.95,
-          "ap50_95": 0.8521
+          "gt_instances": 45,
+          "ap50": 0.6831,
+          "ap50_95": 0.5602
         },
         {
           "class_id": 55,
           "coco_category_id": 61,
           "class_name": "cake",
-          "gt_instances": 1,
-          "ap50": 1.0,
-          "ap50_95": 1.0
+          "gt_instances": 58,
+          "ap50": 0.2625,
+          "ap50_95": 0.1582
         },
         {
           "class_id": 56,
           "coco_category_id": 62,
           "class_name": "chair",
-          "gt_instances": 17,
-          "ap50": 0.5035,
-          "ap50_95": 0.2829
+          "gt_instances": 316,
+          "ap50": 0.4715,
+          "ap50_95": 0.3246
         },
         {
           "class_id": 57,
           "coco_category_id": 63,
           "class_name": "couch",
-          "gt_instances": 4,
-          "ap50": 0.6473,
-          "ap50_95": 0.534
+          "gt_instances": 49,
+          "ap50": 0.5744,
+          "ap50_95": 0.4482
         },
         {
           "class_id": 58,
           "coco_category_id": 64,
           "class_name": "potted plant",
-          "gt_instances": 5,
-          "ap50": 0.9434,
-          "ap50_95": 0.6024
+          "gt_instances": 52,
+          "ap50": 0.479,
+          "ap50_95": 0.2312
         },
         {
           "class_id": 59,
           "coco_category_id": 65,
           "class_name": "bed",
-          "gt_instances": 2,
-          "ap50": 0.615,
-          "ap50_95": 0.5177
+          "gt_instances": 20,
+          "ap50": 0.678,
+          "ap50_95": 0.5406
         },
         {
           "class_id": 60,
           "coco_category_id": 67,
           "class_name": "dining table",
-          "gt_instances": 3,
-          "ap50": 0.6886,
-          "ap50_95": 0.6735
+          "gt_instances": 123,
+          "ap50": 0.4841,
+          "ap50_95": 0.3191
         },
         {
           "class_id": 61,
           "coco_category_id": 70,
           "class_name": "toilet",
-          "gt_instances": 2,
-          "ap50": 0.703,
-          "ap50_95": 0.6832
+          "gt_instances": 8,
+          "ap50": 0.9385,
+          "ap50_95": 0.8373
         },
         {
           "class_id": 62,
           "coco_category_id": 72,
           "class_name": "tv",
-          "gt_instances": 2,
-          "ap50": 0.7525,
-          "ap50_95": 0.703
+          "gt_instances": 54,
+          "ap50": 0.8257,
+          "ap50_95": 0.6615
         },
         {
           "class_id": 63,
           "coco_category_id": 73,
           "class_name": "laptop",
-          "gt_instances": 3,
-          "ap50": 0.6321,
-          "ap50_95": 0.5098
+          "gt_instances": 36,
+          "ap50": 0.7,
+          "ap50_95": 0.5956
         },
         {
           "class_id": 64,
           "coco_category_id": 74,
           "class_name": "mouse",
-          "gt_instances": 2,
-          "ap50": 0.1683,
-          "ap50_95": 0.0337
+          "gt_instances": 25,
+          "ap50": 0.7977,
+          "ap50_95": 0.563
         },
         {
           "class_id": 65,
           "coco_category_id": 75,
           "class_name": "remote",
-          "gt_instances": 7,
-          "ap50": 0.5825,
-          "ap50_95": 0.4888
+          "gt_instances": 42,
+          "ap50": 0.3234,
+          "ap50_95": 0.2124
+        },
+        {
+          "class_id": 66,
+          "coco_category_id": 76,
+          "class_name": "keyboard",
+          "gt_instances": 33,
+          "ap50": 0.7439,
+          "ap50_95": 0.5567
         },
         {
           "class_id": 67,
           "coco_category_id": 77,
           "class_name": "cell phone",
-          "gt_instances": 7,
-          "ap50": 0.0733,
-          "ap50_95": 0.0317
+          "gt_instances": 32,
+          "ap50": 0.3632,
+          "ap50_95": 0.2798
+        },
+        {
+          "class_id": 68,
+          "coco_category_id": 78,
+          "class_name": "microwave",
+          "gt_instances": 24,
+          "ap50": 0.6098,
+          "ap50_95": 0.4839
         },
         {
           "class_id": 69,
           "coco_category_id": 79,
           "class_name": "oven",
-          "gt_instances": 1,
-          "ap50": 0.1667,
-          "ap50_95": 0.1167
+          "gt_instances": 41,
+          "ap50": 0.5853,
+          "ap50_95": 0.4037
+        },
+        {
+          "class_id": 70,
+          "coco_category_id": 80,
+          "class_name": "toaster",
+          "gt_instances": 9,
+          "ap50": 0.5892,
+          "ap50_95": 0.4074
         },
         {
           "class_id": 71,
           "coco_category_id": 81,
           "class_name": "sink",
-          "gt_instances": 3,
-          "ap50": 0.1683,
-          "ap50_95": 0.1178
+          "gt_instances": 38,
+          "ap50": 0.3994,
+          "ap50_95": 0.2198
         },
         {
           "class_id": 72,
           "coco_category_id": 82,
           "class_name": "refrigerator",
-          "gt_instances": 2,
-          "ap50": 0.25,
-          "ap50_95": 0.1671
+          "gt_instances": 27,
+          "ap50": 0.7468,
+          "ap50_95": 0.5567
         },
         {
           "class_id": 73,
           "coco_category_id": 84,
           "class_name": "book",
-          "gt_instances": 24,
-          "ap50": 0.2185,
-          "ap50_95": 0.0916
+          "gt_instances": 219,
+          "ap50": 0.1973,
+          "ap50_95": 0.0917
         },
         {
           "class_id": 74,
           "coco_category_id": 85,
           "class_name": "clock",
-          "gt_instances": 3,
-          "ap50": 1.0,
-          "ap50_95": 0.8663
+          "gt_instances": 24,
+          "ap50": 0.4303,
+          "ap50_95": 0.3049
+        },
+        {
+          "class_id": 75,
+          "coco_category_id": 86,
+          "class_name": "vase",
+          "gt_instances": 40,
+          "ap50": 0.4271,
+          "ap50_95": 0.2671
+        },
+        {
+          "class_id": 76,
+          "coco_category_id": 87,
+          "class_name": "scissors",
+          "gt_instances": 9,
+          "ap50": 0.4487,
+          "ap50_95": 0.2955
         },
         {
           "class_id": 77,
           "coco_category_id": 88,
           "class_name": "teddy bear",
-          "gt_instances": 17,
-          "ap50": 0.7102,
-          "ap50_95": 0.4692
+          "gt_instances": 16,
+          "ap50": 0.7977,
+          "ap50_95": 0.546
+        },
+        {
+          "class_id": 78,
+          "coco_category_id": 89,
+          "class_name": "hair drier",
+          "gt_instances": 9,
+          "ap50": 0.0866,
+          "ap50_95": 0.0671
         },
         {
           "class_id": 79,
           "coco_category_id": 90,
           "class_name": "toothbrush",
-          "gt_instances": 3,
-          "ap50": 1.0,
-          "ap50_95": 0.6106
+          "gt_instances": 15,
+          "ap50": 0.179,
+          "ap50_95": 0.1031
         }
       ],
       "checkpoint_disk_mb": 6.25
     },
     "ONNX FP32": {
       "model_size_mb": 12.24,
-      "isolated_peak_rss_mb": 355.3,
-      "rss_delta_mb": 15.76,
-      "mean_ms": 35.14,
-      "std_ms": 4.02,
-      "trial_mean_std_ms": 2.0,
-      "median_ms": 33.98,
-      "p95_ms": 41.32,
-      "fps": 28.46,
-      "speedup_vs_pytorch_fp32": 1.76,
+      "isolated_peak_rss_mb": 357.27,
+      "rss_delta_mb": 29.13,
+      "mean_ms": 36.66,
+      "std_ms": 3.33,
+      "trial_mean_std_ms": 0.57,
+      "median_ms": 36.08,
+      "p95_ms": 41.38,
+      "fps": 27.28,
+      "speedup_vs_pytorch_fp32": 1.6,
       "trial_means_ms": [
-        33.63,
-        38.64,
-        34.84,
-        34.25,
-        34.33
+        36.05,
+        36.74,
+        37.19
       ],
-      "map50": 0.6096,
-      "map50_95": 0.4613,
-      "precision": 0.7827,
-      "recall": 0.5042,
+      "map50": 0.5326,
+      "map50_95": 0.389,
+      "precision": 0.6268,
+      "recall": 0.4735,
       "operating_point": {
         "conf_thres": 0.25,
         "iou_thres": 0.5,
-        "true_positives": 202,
-        "false_positives": 57,
-        "false_negatives": 185,
-        "precision_at_op": 0.7799,
-        "recall_at_op": 0.522,
-        "f1_at_op": 0.6254,
+        "true_positives": 2180,
+        "false_positives": 980,
+        "false_negatives": 2724,
+        "precision_at_op": 0.6899,
+        "recall_at_op": 0.4445,
+        "f1_at_op": 0.5407,
         "nms_iou_thres": 0.45
       },
-      "postprocess_mean_ms": 3.468,
+      "postprocess_mean_ms": 15.44,
       "per_class_ap": [
         {
           "class_id": 0,
           "coco_category_id": 1,
           "class_name": "person",
-          "gt_instances": 115,
-          "ap50": 0.7889,
-          "ap50_95": 0.5978
+          "gt_instances": 1167,
+          "ap50": 0.7425,
+          "ap50_95": 0.5084
         },
         {
           "class_id": 1,
           "coco_category_id": 2,
           "class_name": "bicycle",
-          "gt_instances": 5,
-          "ap50": 0.3234,
-          "ap50_95": 0.1304
+          "gt_instances": 44,
+          "ap50": 0.3676,
+          "ap50_95": 0.2422
         },
         {
           "class_id": 2,
           "coco_category_id": 3,
           "class_name": "car",
-          "gt_instances": 17,
-          "ap50": 0.1213,
-          "ap50_95": 0.0827
+          "gt_instances": 144,
+          "ap50": 0.528,
+          "ap50_95": 0.3467
         },
         {
           "class_id": 3,
           "coco_category_id": 4,
           "class_name": "motorcycle",
-          "gt_instances": 2,
-          "ap50": 1.0,
-          "ap50_95": 0.9252
+          "gt_instances": 46,
+          "ap50": 0.5221,
+          "ap50_95": 0.2979
         },
         {
           "class_id": 4,
           "coco_category_id": 5,
           "class_name": "airplane",
-          "gt_instances": 3,
-          "ap50": 1.0,
-          "ap50_95": 0.699
+          "gt_instances": 8,
+          "ap50": 0.9743,
+          "ap50_95": 0.8302
         },
         {
           "class_id": 5,
           "coco_category_id": 6,
           "class_name": "bus",
-          "gt_instances": 6,
-          "ap50": 0.6634,
-          "ap50_95": 0.6307
+          "gt_instances": 12,
+          "ap50": 0.8456,
+          "ap50_95": 0.7582
+        },
+        {
+          "class_id": 6,
+          "coco_category_id": 7,
+          "class_name": "train",
+          "gt_instances": 11,
+          "ap50": 0.8353,
+          "ap50_95": 0.691
         },
         {
           "class_id": 7,
           "coco_category_id": 8,
           "class_name": "truck",
-          "gt_instances": 3,
-          "ap50": 0.0,
-          "ap50_95": 0.0
+          "gt_instances": 41,
+          "ap50": 0.5265,
+          "ap50_95": 0.4067
         },
         {
           "class_id": 8,
           "coco_category_id": 9,
           "class_name": "boat",
-          "gt_instances": 6,
-          "ap50": 0.3558,
-          "ap50_95": 0.159
+          "gt_instances": 32,
+          "ap50": 0.4408,
+          "ap50_95": 0.2662
         },
         {
           "class_id": 9,
           "coco_category_id": 10,
           "class_name": "traffic light",
-          "gt_instances": 2,
-          "ap50": 0.0,
-          "ap50_95": 0.0
+          "gt_instances": 40,
+          "ap50": 0.4834,
+          "ap50_95": 0.2788
+        },
+        {
+          "class_id": 10,
+          "coco_category_id": 11,
+          "class_name": "fire hydrant",
+          "gt_instances": 9,
+          "ap50": 0.5596,
+          "ap50_95": 0.4785
+        },
+        {
+          "class_id": 11,
+          "coco_category_id": 13,
+          "class_name": "stop sign",
+          "gt_instances": 10,
+          "ap50": 0.6667,
+          "ap50_95": 0.6314
+        },
+        {
+          "class_id": 12,
+          "coco_category_id": 14,
+          "class_name": "parking meter",
+          "gt_instances": 9,
+          "ap50": 0.7083,
+          "ap50_95": 0.6144
         },
         {
           "class_id": 13,
           "coco_category_id": 15,
           "class_name": "bench",
-          "gt_instances": 2,
-          "ap50": 0.505,
-          "ap50_95": 0.4545
+          "gt_instances": 45,
+          "ap50": 0.1526,
+          "ap50_95": 0.1102
         },
         {
           "class_id": 14,
           "coco_category_id": 16,
           "class_name": "bird",
-          "gt_instances": 8,
-          "ap50": 1.0,
-          "ap50_95": 0.6328
+          "gt_instances": 21,
+          "ap50": 0.4696,
+          "ap50_95": 0.366
         },
         {
           "class_id": 15,
           "coco_category_id": 17,
           "class_name": "cat",
-          "gt_instances": 4,
-          "ap50": 1.0,
-          "ap50_95": 0.9064
+          "gt_instances": 15,
+          "ap50": 0.8986,
+          "ap50_95": 0.6675
         },
         {
           "class_id": 16,
           "coco_category_id": 18,
           "class_name": "dog",
-          "gt_instances": 4,
-          "ap50": 0.8556,
-          "ap50_95": 0.5207
+          "gt_instances": 31,
+          "ap50": 0.5683,
+          "ap50_95": 0.4793
+        },
+        {
+          "class_id": 17,
+          "coco_category_id": 19,
+          "class_name": "horse",
+          "gt_instances": 35,
+          "ap50": 0.5751,
+          "ap50_95": 0.3607
+        },
+        {
+          "class_id": 18,
+          "coco_category_id": 20,
+          "class_name": "sheep",
+          "gt_instances": 36,
+          "ap50": 0.6695,
+          "ap50_95": 0.5254
+        },
+        {
+          "class_id": 19,
+          "coco_category_id": 21,
+          "class_name": "cow",
+          "gt_instances": 25,
+          "ap50": 0.4875,
+          "ap50_95": 0.3903
         },
         {
           "class_id": 20,
           "coco_category_id": 22,
           "class_name": "elephant",
-          "gt_instances": 7,
-          "ap50": 1.0,
-          "ap50_95": 0.752
+          "gt_instances": 16,
+          "ap50": 0.6913,
+          "ap50_95": 0.4994
         },
         {
           "class_id": 21,
           "coco_category_id": 23,
           "class_name": "bear",
-          "gt_instances": 1,
+          "gt_instances": 8,
           "ap50": 1.0,
-          "ap50_95": 1.0
+          "ap50_95": 0.9243
+        },
+        {
+          "class_id": 22,
+          "coco_category_id": 24,
+          "class_name": "zebra",
+          "gt_instances": 18,
+          "ap50": 0.964,
+          "ap50_95": 0.8025
+        },
+        {
+          "class_id": 23,
+          "coco_category_id": 25,
+          "class_name": "giraffe",
+          "gt_instances": 17,
+          "ap50": 0.978,
+          "ap50_95": 0.8496
         },
         {
           "class_id": 24,
           "coco_category_id": 27,
           "class_name": "backpack",
-          "gt_instances": 2,
-          "ap50": 0.5151,
-          "ap50_95": 0.1965
+          "gt_instances": 57,
+          "ap50": 0.2617,
+          "ap50_95": 0.1081
+        },
+        {
+          "class_id": 25,
+          "coco_category_id": 28,
+          "class_name": "umbrella",
+          "gt_instances": 27,
+          "ap50": 0.349,
+          "ap50_95": 0.2415
         },
         {
           "class_id": 26,
           "coco_category_id": 31,
           "class_name": "handbag",
-          "gt_instances": 8,
-          "ap50": 0.3205,
-          "ap50_95": 0.1457
+          "gt_instances": 70,
+          "ap50": 0.2119,
+          "ap50_95": 0.0852
         },
         {
           "class_id": 27,
           "coco_category_id": 32,
           "class_name": "tie",
-          "gt_instances": 4,
-          "ap50": 0.505,
-          "ap50_95": 0.4307
+          "gt_instances": 36,
+          "ap50": 0.2785,
+          "ap50_95": 0.1406
         },
         {
           "class_id": 28,
           "coco_category_id": 33,
           "class_name": "suitcase",
-          "gt_instances": 1,
-          "ap50": 1.0,
-          "ap50_95": 1.0
+          "gt_instances": 51,
+          "ap50": 0.4868,
+          "ap50_95": 0.305
         },
         {
           "class_id": 29,
           "coco_category_id": 34,
           "class_name": "frisbee",
-          "gt_instances": 3,
-          "ap50": 0.6634,
-          "ap50_95": 0.6307
+          "gt_instances": 14,
+          "ap50": 0.7421,
+          "ap50_95": 0.543
         },
         {
           "class_id": 30,
           "coco_category_id": 35,
           "class_name": "skis",
-          "gt_instances": 1,
-          "ap50": 1.0,
-          "ap50_95": 0.5
+          "gt_instances": 15,
+          "ap50": 0.273,
+          "ap50_95": 0.0688
+        },
+        {
+          "class_id": 31,
+          "coco_category_id": 36,
+          "class_name": "snowboard",
+          "gt_instances": 9,
+          "ap50": 0.3726,
+          "ap50_95": 0.2901
         },
         {
           "class_id": 32,
           "coco_category_id": 37,
           "class_name": "sports ball",
-          "gt_instances": 5,
-          "ap50": 0.3555,
-          "ap50_95": 0.1881
+          "gt_instances": 25,
+          "ap50": 0.4403,
+          "ap50_95": 0.2908
         },
         {
           "class_id": 33,
           "coco_category_id": 38,
           "class_name": "kite",
-          "gt_instances": 4,
-          "ap50": 0.4165,
-          "ap50_95": 0.1209
+          "gt_instances": 53,
+          "ap50": 0.5349,
+          "ap50_95": 0.3519
         },
         {
           "class_id": 34,
           "coco_category_id": 39,
           "class_name": "baseball bat",
-          "gt_instances": 2,
-          "ap50": 0.5172,
-          "ap50_95": 0.3042
+          "gt_instances": 15,
+          "ap50": 0.5051,
+          "ap50_95": 0.3304
         },
         {
           "class_id": 35,
           "coco_category_id": 40,
           "class_name": "baseball glove",
-          "gt_instances": 4,
-          "ap50": 0.7525,
-          "ap50_95": 0.5406
+          "gt_instances": 23,
+          "ap50": 0.5912,
+          "ap50_95": 0.3509
         },
         {
           "class_id": 36,
           "coco_category_id": 41,
           "class_name": "skateboard",
-          "gt_instances": 2,
-          "ap50": 1.0,
-          "ap50_95": 0.7505
+          "gt_instances": 9,
+          "ap50": 0.9703,
+          "ap50_95": 0.738
+        },
+        {
+          "class_id": 37,
+          "coco_category_id": 42,
+          "class_name": "surfboard",
+          "gt_instances": 10,
+          "ap50": 0.5186,
+          "ap50_95": 0.3997
         },
         {
           "class_id": 38,
           "coco_category_id": 43,
           "class_name": "tennis racket",
-          "gt_instances": 7,
-          "ap50": 0.5231,
-          "ap50_95": 0.3213
+          "gt_instances": 12,
+          "ap50": 0.6036,
+          "ap50_95": 0.4179
         },
         {
           "class_id": 39,
           "coco_category_id": 44,
           "class_name": "bottle",
-          "gt_instances": 5,
-          "ap50": 0.1792,
-          "ap50_95": 0.1408
+          "gt_instances": 224,
+          "ap50": 0.4254,
+          "ap50_95": 0.2818
         },
         {
           "class_id": 40,
           "coco_category_id": 46,
           "class_name": "wine glass",
-          "gt_instances": 1,
-          "ap50": 1.0,
-          "ap50_95": 0.8
+          "gt_instances": 74,
+          "ap50": 0.3233,
+          "ap50_95": 0.2229
         },
         {
           "class_id": 41,
           "coco_category_id": 47,
           "class_name": "cup",
-          "gt_instances": 6,
-          "ap50": 0.6472,
-          "ap50_95": 0.4919
+          "gt_instances": 196,
+          "ap50": 0.4753,
+          "ap50_95": 0.335
         },
         {
           "class_id": 42,
           "coco_category_id": 48,
           "class_name": "fork",
-          "gt_instances": 1,
-          "ap50": 0.0196,
-          "ap50_95": 0.0098
+          "gt_instances": 50,
+          "ap50": 0.3188,
+          "ap50_95": 0.2235
         },
         {
           "class_id": 43,
           "coco_category_id": 49,
           "class_name": "knife",
-          "gt_instances": 2,
-          "ap50": 0.0,
-          "ap50_95": 0.0
+          "gt_instances": 74,
+          "ap50": 0.1826,
+          "ap50_95": 0.1032
         },
         {
           "class_id": 44,
           "coco_category_id": 50,
           "class_name": "spoon",
-          "gt_instances": 2,
-          "ap50": 1.0,
-          "ap50_95": 0.4222
+          "gt_instances": 69,
+          "ap50": 0.0732,
+          "ap50_95": 0.0403
         },
         {
           "class_id": 45,
           "coco_category_id": 51,
           "class_name": "bowl",
-          "gt_instances": 4,
-          "ap50": 0.7878,
-          "ap50_95": 0.6489
+          "gt_instances": 161,
+          "ap50": 0.5031,
+          "ap50_95": 0.3517
+        },
+        {
+          "class_id": 46,
+          "coco_category_id": 52,
+          "class_name": "banana",
+          "gt_instances": 73,
+          "ap50": 0.4304,
+          "ap50_95": 0.2877
+        },
+        {
+          "class_id": 47,
+          "coco_category_id": 53,
+          "class_name": "apple",
+          "gt_instances": 54,
+          "ap50": 0.2189,
+          "ap50_95": 0.1446
+        },
+        {
+          "class_id": 48,
+          "coco_category_id": 54,
+          "class_name": "sandwich",
+          "gt_instances": 51,
+          "ap50": 0.3683,
+          "ap50_95": 0.2495
+        },
+        {
+          "class_id": 49,
+          "coco_category_id": 55,
+          "class_name": "orange",
+          "gt_instances": 53,
+          "ap50": 0.2952,
+          "ap50_95": 0.1732
         },
         {
           "class_id": 50,
           "coco_category_id": 56,
           "class_name": "broccoli",
-          "gt_instances": 3,
-          "ap50": 0.3728,
-          "ap50_95": 0.3174
+          "gt_instances": 65,
+          "ap50": 0.4639,
+          "ap50_95": 0.2802
         },
         {
           "class_id": 51,
           "coco_category_id": 57,
           "class_name": "carrot",
-          "gt_instances": 10,
-          "ap50": 0.7857,
-          "ap50_95": 0.5914
+          "gt_instances": 65,
+          "ap50": 0.3901,
+          "ap50_95": 0.2605
+        },
+        {
+          "class_id": 52,
+          "coco_category_id": 58,
+          "class_name": "hot dog",
+          "gt_instances": 14,
+          "ap50": 0.5911,
+          "ap50_95": 0.4974
         },
         {
           "class_id": 53,
           "coco_category_id": 59,
           "class_name": "pizza",
-          "gt_instances": 3,
-          "ap50": 1.0,
-          "ap50_95": 0.899
+          "gt_instances": 51,
+          "ap50": 0.5284,
+          "ap50_95": 0.4163
         },
         {
           "class_id": 54,
           "coco_category_id": 60,
           "class_name": "donut",
-          "gt_instances": 14,
-          "ap50": 0.95,
-          "ap50_95": 0.8521
+          "gt_instances": 45,
+          "ap50": 0.6831,
+          "ap50_95": 0.5602
         },
         {
           "class_id": 55,
           "coco_category_id": 61,
           "class_name": "cake",
-          "gt_instances": 1,
-          "ap50": 1.0,
-          "ap50_95": 1.0
+          "gt_instances": 58,
+          "ap50": 0.2625,
+          "ap50_95": 0.1582
         },
         {
           "class_id": 56,
           "coco_category_id": 62,
           "class_name": "chair",
-          "gt_instances": 17,
-          "ap50": 0.5035,
-          "ap50_95": 0.2829
+          "gt_instances": 316,
+          "ap50": 0.4715,
+          "ap50_95": 0.3246
         },
         {
           "class_id": 57,
           "coco_category_id": 63,
           "class_name": "couch",
-          "gt_instances": 4,
-          "ap50": 0.6473,
-          "ap50_95": 0.534
+          "gt_instances": 49,
+          "ap50": 0.5744,
+          "ap50_95": 0.4482
         },
         {
           "class_id": 58,
           "coco_category_id": 64,
           "class_name": "potted plant",
-          "gt_instances": 5,
-          "ap50": 0.9434,
-          "ap50_95": 0.6024
+          "gt_instances": 52,
+          "ap50": 0.479,
+          "ap50_95": 0.2312
         },
         {
           "class_id": 59,
           "coco_category_id": 65,
           "class_name": "bed",
-          "gt_instances": 2,
-          "ap50": 0.615,
-          "ap50_95": 0.5177
+          "gt_instances": 20,
+          "ap50": 0.678,
+          "ap50_95": 0.5406
         },
         {
           "class_id": 60,
           "coco_category_id": 67,
           "class_name": "dining table",
-          "gt_instances": 3,
-          "ap50": 0.6886,
-          "ap50_95": 0.6735
+          "gt_instances": 123,
+          "ap50": 0.4841,
+          "ap50_95": 0.3191
         },
         {
           "class_id": 61,
           "coco_category_id": 70,
           "class_name": "toilet",
-          "gt_instances": 2,
-          "ap50": 0.703,
-          "ap50_95": 0.6832
+          "gt_instances": 8,
+          "ap50": 0.9385,
+          "ap50_95": 0.8373
         },
         {
           "class_id": 62,
           "coco_category_id": 72,
           "class_name": "tv",
-          "gt_instances": 2,
-          "ap50": 0.7525,
-          "ap50_95": 0.703
+          "gt_instances": 54,
+          "ap50": 0.8257,
+          "ap50_95": 0.6615
         },
         {
           "class_id": 63,
           "coco_category_id": 73,
           "class_name": "laptop",
-          "gt_instances": 3,
-          "ap50": 0.6321,
-          "ap50_95": 0.5098
+          "gt_instances": 36,
+          "ap50": 0.7,
+          "ap50_95": 0.5956
         },
         {
           "class_id": 64,
           "coco_category_id": 74,
           "class_name": "mouse",
-          "gt_instances": 2,
-          "ap50": 0.1683,
-          "ap50_95": 0.0337
+          "gt_instances": 25,
+          "ap50": 0.7977,
+          "ap50_95": 0.563
         },
         {
           "class_id": 65,
           "coco_category_id": 75,
           "class_name": "remote",
-          "gt_instances": 7,
-          "ap50": 0.5825,
-          "ap50_95": 0.4888
+          "gt_instances": 42,
+          "ap50": 0.3234,
+          "ap50_95": 0.2124
+        },
+        {
+          "class_id": 66,
+          "coco_category_id": 76,
+          "class_name": "keyboard",
+          "gt_instances": 33,
+          "ap50": 0.7439,
+          "ap50_95": 0.5567
         },
         {
           "class_id": 67,
           "coco_category_id": 77,
           "class_name": "cell phone",
-          "gt_instances": 7,
-          "ap50": 0.0733,
-          "ap50_95": 0.0317
+          "gt_instances": 32,
+          "ap50": 0.3632,
+          "ap50_95": 0.2798
+        },
+        {
+          "class_id": 68,
+          "coco_category_id": 78,
+          "class_name": "microwave",
+          "gt_instances": 24,
+          "ap50": 0.6098,
+          "ap50_95": 0.4839
         },
         {
           "class_id": 69,
           "coco_category_id": 79,
           "class_name": "oven",
-          "gt_instances": 1,
-          "ap50": 0.1667,
-          "ap50_95": 0.1167
+          "gt_instances": 41,
+          "ap50": 0.5853,
+          "ap50_95": 0.4037
+        },
+        {
+          "class_id": 70,
+          "coco_category_id": 80,
+          "class_name": "toaster",
+          "gt_instances": 9,
+          "ap50": 0.5892,
+          "ap50_95": 0.4074
         },
         {
           "class_id": 71,
           "coco_category_id": 81,
           "class_name": "sink",
-          "gt_instances": 3,
-          "ap50": 0.1683,
-          "ap50_95": 0.1178
+          "gt_instances": 38,
+          "ap50": 0.3994,
+          "ap50_95": 0.2198
         },
         {
           "class_id": 72,
           "coco_category_id": 82,
           "class_name": "refrigerator",
-          "gt_instances": 2,
-          "ap50": 0.25,
-          "ap50_95": 0.1671
+          "gt_instances": 27,
+          "ap50": 0.7468,
+          "ap50_95": 0.5567
         },
         {
           "class_id": 73,
           "coco_category_id": 84,
           "class_name": "book",
-          "gt_instances": 24,
-          "ap50": 0.2185,
-          "ap50_95": 0.0916
+          "gt_instances": 219,
+          "ap50": 0.1973,
+          "ap50_95": 0.0917
         },
         {
           "class_id": 74,
           "coco_category_id": 85,
           "class_name": "clock",
-          "gt_instances": 3,
-          "ap50": 1.0,
-          "ap50_95": 0.8663
+          "gt_instances": 24,
+          "ap50": 0.4303,
+          "ap50_95": 0.3049
+        },
+        {
+          "class_id": 75,
+          "coco_category_id": 86,
+          "class_name": "vase",
+          "gt_instances": 40,
+          "ap50": 0.4271,
+          "ap50_95": 0.2671
+        },
+        {
+          "class_id": 76,
+          "coco_category_id": 87,
+          "class_name": "scissors",
+          "gt_instances": 9,
+          "ap50": 0.4487,
+          "ap50_95": 0.2955
         },
         {
           "class_id": 77,
           "coco_category_id": 88,
           "class_name": "teddy bear",
-          "gt_instances": 17,
-          "ap50": 0.7102,
-          "ap50_95": 0.4692
+          "gt_instances": 16,
+          "ap50": 0.7977,
+          "ap50_95": 0.546
+        },
+        {
+          "class_id": 78,
+          "coco_category_id": 89,
+          "class_name": "hair drier",
+          "gt_instances": 9,
+          "ap50": 0.0866,
+          "ap50_95": 0.0671
         },
         {
           "class_id": 79,
           "coco_category_id": 90,
           "class_name": "toothbrush",
-          "gt_instances": 3,
-          "ap50": 1.0,
-          "ap50_95": 0.6106
+          "gt_instances": 15,
+          "ap50": 0.179,
+          "ap50_95": 0.1031
         }
       ]
     },
     "ONNX Static INT8": {
       "model_size_mb": 3.48,
-      "isolated_peak_rss_mb": 364.38,
-      "rss_delta_mb": 3.46,
-      "mean_ms": 27.42,
-      "std_ms": 2.46,
-      "trial_mean_std_ms": 1.27,
-      "median_ms": 26.89,
-      "p95_ms": 32.18,
-      "fps": 36.47,
-      "speedup_vs_pytorch_fp32": 2.26,
+      "isolated_peak_rss_mb": 364.54,
+      "rss_delta_mb": 4.18,
+      "mean_ms": 28.46,
+      "std_ms": 4.43,
+      "trial_mean_std_ms": 0.63,
+      "median_ms": 27.64,
+      "p95_ms": 33.83,
+      "fps": 35.13,
+      "speedup_vs_pytorch_fp32": 2.07,
       "trial_means_ms": [
-        25.76,
-        28.23,
-        26.97,
-        27.08,
-        29.07
+        28.21,
+        28.0,
+        29.18
       ],
-      "map50": 0.6049,
-      "map50_95": 0.4599,
-      "precision": 0.7798,
-      "recall": 0.4945,
+      "map50": 0.5195,
+      "map50_95": 0.376,
+      "precision": 0.6117,
+      "recall": 0.4602,
       "operating_point": {
         "conf_thres": 0.25,
         "iou_thres": 0.5,
-        "true_positives": 197,
-        "false_positives": 59,
-        "false_negatives": 190,
-        "precision_at_op": 0.7695,
-        "recall_at_op": 0.509,
-        "f1_at_op": 0.6128,
+        "true_positives": 2134,
+        "false_positives": 924,
+        "false_negatives": 2770,
+        "precision_at_op": 0.6978,
+        "recall_at_op": 0.4352,
+        "f1_at_op": 0.536,
         "nms_iou_thres": 0.45
       },
-      "postprocess_mean_ms": 3.846,
+      "postprocess_mean_ms": 18.054,
       "per_class_ap": [
         {
           "class_id": 0,
           "coco_category_id": 1,
           "class_name": "person",
-          "gt_instances": 115,
-          "ap50": 0.7756,
-          "ap50_95": 0.5796
+          "gt_instances": 1167,
+          "ap50": 0.7397,
+          "ap50_95": 0.5008
         },
         {
           "class_id": 1,
           "coco_category_id": 2,
           "class_name": "bicycle",
-          "gt_instances": 5,
-          "ap50": 0.3522,
-          "ap50_95": 0.1335
+          "gt_instances": 44,
+          "ap50": 0.3547,
+          "ap50_95": 0.2152
         },
         {
           "class_id": 2,
           "coco_category_id": 3,
           "class_name": "car",
-          "gt_instances": 17,
-          "ap50": 0.088,
-          "ap50_95": 0.0697
+          "gt_instances": 144,
+          "ap50": 0.5051,
+          "ap50_95": 0.3286
         },
         {
           "class_id": 3,
           "coco_category_id": 4,
           "class_name": "motorcycle",
-          "gt_instances": 2,
-          "ap50": 1.0,
-          "ap50_95": 0.9252
+          "gt_instances": 46,
+          "ap50": 0.531,
+          "ap50_95": 0.2918
         },
         {
           "class_id": 4,
           "coco_category_id": 5,
           "class_name": "airplane",
-          "gt_instances": 3,
-          "ap50": 1.0,
-          "ap50_95": 0.7158
+          "gt_instances": 8,
+          "ap50": 0.9594,
+          "ap50_95": 0.8095
         },
         {
           "class_id": 5,
           "coco_category_id": 6,
           "class_name": "bus",
-          "gt_instances": 6,
-          "ap50": 0.6634,
-          "ap50_95": 0.6307
+          "gt_instances": 12,
+          "ap50": 0.8508,
+          "ap50_95": 0.7796
+        },
+        {
+          "class_id": 6,
+          "coco_category_id": 7,
+          "class_name": "train",
+          "gt_instances": 11,
+          "ap50": 0.7472,
+          "ap50_95": 0.6128
         },
         {
           "class_id": 7,
           "coco_category_id": 8,
           "class_name": "truck",
-          "gt_instances": 3,
-          "ap50": 0.0,
-          "ap50_95": 0.0
+          "gt_instances": 41,
+          "ap50": 0.5054,
+          "ap50_95": 0.3983
         },
         {
           "class_id": 8,
           "coco_category_id": 9,
           "class_name": "boat",
-          "gt_instances": 6,
-          "ap50": 0.4369,
-          "ap50_95": 0.1906
+          "gt_instances": 32,
+          "ap50": 0.4249,
+          "ap50_95": 0.2384
         },
         {
           "class_id": 9,
           "coco_category_id": 10,
           "class_name": "traffic light",
-          "gt_instances": 2,
-          "ap50": 0.0,
-          "ap50_95": 0.0
+          "gt_instances": 40,
+          "ap50": 0.4868,
+          "ap50_95": 0.2878
+        },
+        {
+          "class_id": 10,
+          "coco_category_id": 11,
+          "class_name": "fire hydrant",
+          "gt_instances": 9,
+          "ap50": 0.5628,
+          "ap50_95": 0.4984
+        },
+        {
+          "class_id": 11,
+          "coco_category_id": 13,
+          "class_name": "stop sign",
+          "gt_instances": 10,
+          "ap50": 0.6814,
+          "ap50_95": 0.6394
+        },
+        {
+          "class_id": 12,
+          "coco_category_id": 14,
+          "class_name": "parking meter",
+          "gt_instances": 9,
+          "ap50": 0.7355,
+          "ap50_95": 0.6034
         },
         {
           "class_id": 13,
           "coco_category_id": 15,
           "class_name": "bench",
-          "gt_instances": 2,
-          "ap50": 0.5139,
-          "ap50_95": 0.4562
+          "gt_instances": 45,
+          "ap50": 0.1557,
+          "ap50_95": 0.1113
         },
         {
           "class_id": 14,
           "coco_category_id": 16,
           "class_name": "bird",
-          "gt_instances": 8,
-          "ap50": 0.95,
-          "ap50_95": 0.5913
+          "gt_instances": 21,
+          "ap50": 0.4016,
+          "ap50_95": 0.3048
         },
         {
           "class_id": 15,
           "coco_category_id": 17,
           "class_name": "cat",
-          "gt_instances": 4,
-          "ap50": 1.0,
-          "ap50_95": 0.9257
+          "gt_instances": 15,
+          "ap50": 0.8744,
+          "ap50_95": 0.6365
         },
         {
           "class_id": 16,
           "coco_category_id": 18,
           "class_name": "dog",
-          "gt_instances": 4,
-          "ap50": 0.8556,
-          "ap50_95": 0.5506
+          "gt_instances": 31,
+          "ap50": 0.5593,
+          "ap50_95": 0.4589
+        },
+        {
+          "class_id": 17,
+          "coco_category_id": 19,
+          "class_name": "horse",
+          "gt_instances": 35,
+          "ap50": 0.5519,
+          "ap50_95": 0.3245
+        },
+        {
+          "class_id": 18,
+          "coco_category_id": 20,
+          "class_name": "sheep",
+          "gt_instances": 36,
+          "ap50": 0.6927,
+          "ap50_95": 0.5445
+        },
+        {
+          "class_id": 19,
+          "coco_category_id": 21,
+          "class_name": "cow",
+          "gt_instances": 25,
+          "ap50": 0.476,
+          "ap50_95": 0.3835
         },
         {
           "class_id": 20,
           "coco_category_id": 22,
           "class_name": "elephant",
-          "gt_instances": 7,
-          "ap50": 1.0,
-          "ap50_95": 0.765
+          "gt_instances": 16,
+          "ap50": 0.7099,
+          "ap50_95": 0.5321
         },
         {
           "class_id": 21,
           "coco_category_id": 23,
           "class_name": "bear",
-          "gt_instances": 1,
+          "gt_instances": 8,
           "ap50": 1.0,
-          "ap50_95": 0.9
+          "ap50_95": 0.9307
+        },
+        {
+          "class_id": 22,
+          "coco_category_id": 24,
+          "class_name": "zebra",
+          "gt_instances": 18,
+          "ap50": 0.9631,
+          "ap50_95": 0.8178
+        },
+        {
+          "class_id": 23,
+          "coco_category_id": 25,
+          "class_name": "giraffe",
+          "gt_instances": 17,
+          "ap50": 0.981,
+          "ap50_95": 0.8169
         },
         {
           "class_id": 24,
           "coco_category_id": 27,
           "class_name": "backpack",
-          "gt_instances": 2,
-          "ap50": 0.2634,
-          "ap50_95": 0.1686
+          "gt_instances": 57,
+          "ap50": 0.255,
+          "ap50_95": 0.1055
+        },
+        {
+          "class_id": 25,
+          "coco_category_id": 28,
+          "class_name": "umbrella",
+          "gt_instances": 27,
+          "ap50": 0.3529,
+          "ap50_95": 0.2558
         },
         {
           "class_id": 26,
           "coco_category_id": 31,
           "class_name": "handbag",
-          "gt_instances": 8,
-          "ap50": 0.2479,
-          "ap50_95": 0.1074
+          "gt_instances": 70,
+          "ap50": 0.18,
+          "ap50_95": 0.0771
         },
         {
           "class_id": 27,
           "coco_category_id": 32,
           "class_name": "tie",
-          "gt_instances": 4,
-          "ap50": 0.505,
-          "ap50_95": 0.4307
+          "gt_instances": 36,
+          "ap50": 0.2562,
+          "ap50_95": 0.1302
         },
         {
           "class_id": 28,
           "coco_category_id": 33,
           "class_name": "suitcase",
-          "gt_instances": 1,
-          "ap50": 1.0,
-          "ap50_95": 1.0
+          "gt_instances": 51,
+          "ap50": 0.4467,
+          "ap50_95": 0.2505
         },
         {
           "class_id": 29,
           "coco_category_id": 34,
           "class_name": "frisbee",
-          "gt_instances": 3,
-          "ap50": 0.6634,
-          "ap50_95": 0.6307
+          "gt_instances": 14,
+          "ap50": 0.6941,
+          "ap50_95": 0.5174
         },
         {
           "class_id": 30,
           "coco_category_id": 35,
           "class_name": "skis",
-          "gt_instances": 1,
-          "ap50": 1.0,
-          "ap50_95": 0.6062
+          "gt_instances": 15,
+          "ap50": 0.2203,
+          "ap50_95": 0.0573
+        },
+        {
+          "class_id": 31,
+          "coco_category_id": 36,
+          "class_name": "snowboard",
+          "gt_instances": 9,
+          "ap50": 0.3297,
+          "ap50_95": 0.2771
         },
         {
           "class_id": 32,
           "coco_category_id": 37,
           "class_name": "sports ball",
-          "gt_instances": 5,
-          "ap50": 0.3729,
-          "ap50_95": 0.1652
+          "gt_instances": 25,
+          "ap50": 0.4397,
+          "ap50_95": 0.2588
         },
         {
           "class_id": 33,
           "coco_category_id": 38,
           "class_name": "kite",
-          "gt_instances": 4,
-          "ap50": 0.4674,
-          "ap50_95": 0.1478
+          "gt_instances": 53,
+          "ap50": 0.5301,
+          "ap50_95": 0.3192
         },
         {
           "class_id": 34,
           "coco_category_id": 39,
           "class_name": "baseball bat",
-          "gt_instances": 2,
-          "ap50": 0.6464,
-          "ap50_95": 0.2666
+          "gt_instances": 15,
+          "ap50": 0.4917,
+          "ap50_95": 0.3008
         },
         {
           "class_id": 35,
           "coco_category_id": 40,
           "class_name": "baseball glove",
-          "gt_instances": 4,
-          "ap50": 0.7525,
-          "ap50_95": 0.4785
+          "gt_instances": 23,
+          "ap50": 0.5837,
+          "ap50_95": 0.3422
         },
         {
           "class_id": 36,
           "coco_category_id": 41,
           "class_name": "skateboard",
-          "gt_instances": 2,
-          "ap50": 1.0,
-          "ap50_95": 0.9
+          "gt_instances": 9,
+          "ap50": 0.9213,
+          "ap50_95": 0.722
+        },
+        {
+          "class_id": 37,
+          "coco_category_id": 42,
+          "class_name": "surfboard",
+          "gt_instances": 10,
+          "ap50": 0.5172,
+          "ap50_95": 0.37
         },
         {
           "class_id": 38,
           "coco_category_id": 43,
           "class_name": "tennis racket",
-          "gt_instances": 7,
-          "ap50": 0.5514,
-          "ap50_95": 0.3338
+          "gt_instances": 12,
+          "ap50": 0.6003,
+          "ap50_95": 0.3969
         },
         {
           "class_id": 39,
           "coco_category_id": 44,
           "class_name": "bottle",
-          "gt_instances": 5,
-          "ap50": 0.1403,
-          "ap50_95": 0.1237
+          "gt_instances": 224,
+          "ap50": 0.4142,
+          "ap50_95": 0.2764
         },
         {
           "class_id": 40,
           "coco_category_id": 46,
           "class_name": "wine glass",
-          "gt_instances": 1,
-          "ap50": 1.0,
-          "ap50_95": 0.8
+          "gt_instances": 74,
+          "ap50": 0.3181,
+          "ap50_95": 0.2235
         },
         {
           "class_id": 41,
           "coco_category_id": 47,
           "class_name": "cup",
-          "gt_instances": 6,
-          "ap50": 0.5685,
-          "ap50_95": 0.4964
+          "gt_instances": 196,
+          "ap50": 0.4571,
+          "ap50_95": 0.3183
         },
         {
           "class_id": 42,
           "coco_category_id": 48,
           "class_name": "fork",
-          "gt_instances": 1,
-          "ap50": 0.0,
-          "ap50_95": 0.0
+          "gt_instances": 50,
+          "ap50": 0.3196,
+          "ap50_95": 0.2051
         },
         {
           "class_id": 43,
           "coco_category_id": 49,
           "class_name": "knife",
-          "gt_instances": 2,
-          "ap50": 0.0,
-          "ap50_95": 0.0
+          "gt_instances": 74,
+          "ap50": 0.1693,
+          "ap50_95": 0.0906
         },
         {
           "class_id": 44,
           "coco_category_id": 50,
           "class_name": "spoon",
-          "gt_instances": 2,
-          "ap50": 1.0,
-          "ap50_95": 0.4754
+          "gt_instances": 69,
+          "ap50": 0.1075,
+          "ap50_95": 0.0435
         },
         {
           "class_id": 45,
           "coco_category_id": 51,
           "class_name": "bowl",
-          "gt_instances": 4,
-          "ap50": 0.8144,
-          "ap50_95": 0.6563
+          "gt_instances": 161,
+          "ap50": 0.5011,
+          "ap50_95": 0.3443
+        },
+        {
+          "class_id": 46,
+          "coco_category_id": 52,
+          "class_name": "banana",
+          "gt_instances": 73,
+          "ap50": 0.4168,
+          "ap50_95": 0.2573
+        },
+        {
+          "class_id": 47,
+          "coco_category_id": 53,
+          "class_name": "apple",
+          "gt_instances": 54,
+          "ap50": 0.2242,
+          "ap50_95": 0.1532
+        },
+        {
+          "class_id": 48,
+          "coco_category_id": 54,
+          "class_name": "sandwich",
+          "gt_instances": 51,
+          "ap50": 0.3489,
+          "ap50_95": 0.2344
+        },
+        {
+          "class_id": 49,
+          "coco_category_id": 55,
+          "class_name": "orange",
+          "gt_instances": 53,
+          "ap50": 0.2812,
+          "ap50_95": 0.14
         },
         {
           "class_id": 50,
           "coco_category_id": 56,
           "class_name": "broccoli",
-          "gt_instances": 3,
-          "ap50": 0.4217,
-          "ap50_95": 0.3242
+          "gt_instances": 65,
+          "ap50": 0.4489,
+          "ap50_95": 0.2721
         },
         {
           "class_id": 51,
           "coco_category_id": 57,
           "class_name": "carrot",
-          "gt_instances": 10,
-          "ap50": 0.7678,
-          "ap50_95": 0.5777
+          "gt_instances": 65,
+          "ap50": 0.4141,
+          "ap50_95": 0.2628
+        },
+        {
+          "class_id": 52,
+          "coco_category_id": 58,
+          "class_name": "hot dog",
+          "gt_instances": 14,
+          "ap50": 0.5672,
+          "ap50_95": 0.4747
         },
         {
           "class_id": 53,
           "coco_category_id": 59,
           "class_name": "pizza",
-          "gt_instances": 3,
-          "ap50": 1.0,
-          "ap50_95": 0.8653
+          "gt_instances": 51,
+          "ap50": 0.5389,
+          "ap50_95": 0.4313
         },
         {
           "class_id": 54,
           "coco_category_id": 60,
           "class_name": "donut",
-          "gt_instances": 14,
-          "ap50": 0.95,
-          "ap50_95": 0.8493
+          "gt_instances": 45,
+          "ap50": 0.6018,
+          "ap50_95": 0.4596
         },
         {
           "class_id": 55,
           "coco_category_id": 61,
           "class_name": "cake",
-          "gt_instances": 1,
-          "ap50": 1.0,
-          "ap50_95": 1.0
+          "gt_instances": 58,
+          "ap50": 0.2412,
+          "ap50_95": 0.14
         },
         {
           "class_id": 56,
           "coco_category_id": 62,
           "class_name": "chair",
-          "gt_instances": 17,
-          "ap50": 0.4633,
-          "ap50_95": 0.2421
+          "gt_instances": 316,
+          "ap50": 0.4637,
+          "ap50_95": 0.3227
         },
         {
           "class_id": 57,
           "coco_category_id": 63,
           "class_name": "couch",
-          "gt_instances": 4,
-          "ap50": 0.5462,
-          "ap50_95": 0.4417
+          "gt_instances": 49,
+          "ap50": 0.6059,
+          "ap50_95": 0.4734
         },
         {
           "class_id": 58,
           "coco_category_id": 64,
           "class_name": "potted plant",
-          "gt_instances": 5,
-          "ap50": 0.9434,
-          "ap50_95": 0.6157
+          "gt_instances": 52,
+          "ap50": 0.4799,
+          "ap50_95": 0.2549
         },
         {
           "class_id": 59,
           "coco_category_id": 65,
           "class_name": "bed",
-          "gt_instances": 2,
-          "ap50": 0.595,
-          "ap50_95": 0.53
+          "gt_instances": 20,
+          "ap50": 0.6284,
+          "ap50_95": 0.5233
         },
         {
           "class_id": 60,
           "coco_category_id": 67,
           "class_name": "dining table",
-          "gt_instances": 3,
-          "ap50": 0.6949,
-          "ap50_95": 0.6749
+          "gt_instances": 123,
+          "ap50": 0.4867,
+          "ap50_95": 0.325
         },
         {
           "class_id": 61,
           "coco_category_id": 70,
           "class_name": "toilet",
-          "gt_instances": 2,
-          "ap50": 0.6287,
-          "ap50_95": 0.5535
+          "gt_instances": 8,
+          "ap50": 0.8505,
+          "ap50_95": 0.8014
         },
         {
           "class_id": 62,
           "coco_category_id": 72,
           "class_name": "tv",
-          "gt_instances": 2,
-          "ap50": 0.7525,
-          "ap50_95": 0.703
+          "gt_instances": 54,
+          "ap50": 0.8132,
+          "ap50_95": 0.6376
         },
         {
           "class_id": 63,
           "coco_category_id": 73,
           "class_name": "laptop",
-          "gt_instances": 3,
-          "ap50": 0.6987,
-          "ap50_95": 0.5782
+          "gt_instances": 36,
+          "ap50": 0.6861,
+          "ap50_95": 0.5692
         },
         {
           "class_id": 64,
           "coco_category_id": 74,
           "class_name": "mouse",
-          "gt_instances": 2,
-          "ap50": 0.1262,
-          "ap50_95": 0.0126
+          "gt_instances": 25,
+          "ap50": 0.7787,
+          "ap50_95": 0.5834
         },
         {
           "class_id": 65,
           "coco_category_id": 75,
           "class_name": "remote",
-          "gt_instances": 7,
-          "ap50": 0.5128,
-          "ap50_95": 0.4331
+          "gt_instances": 42,
+          "ap50": 0.2962,
+          "ap50_95": 0.1858
+        },
+        {
+          "class_id": 66,
+          "coco_category_id": 76,
+          "class_name": "keyboard",
+          "gt_instances": 33,
+          "ap50": 0.7187,
+          "ap50_95": 0.5454
         },
         {
           "class_id": 67,
           "coco_category_id": 77,
           "class_name": "cell phone",
-          "gt_instances": 7,
-          "ap50": 0.0742,
-          "ap50_95": 0.0267
+          "gt_instances": 32,
+          "ap50": 0.349,
+          "ap50_95": 0.263
+        },
+        {
+          "class_id": 68,
+          "coco_category_id": 78,
+          "class_name": "microwave",
+          "gt_instances": 24,
+          "ap50": 0.5957,
+          "ap50_95": 0.465
         },
         {
           "class_id": 69,
           "coco_category_id": 79,
           "class_name": "oven",
-          "gt_instances": 1,
-          "ap50": 0.1429,
-          "ap50_95": 0.1
+          "gt_instances": 41,
+          "ap50": 0.5922,
+          "ap50_95": 0.3932
+        },
+        {
+          "class_id": 70,
+          "coco_category_id": 80,
+          "class_name": "toaster",
+          "gt_instances": 9,
+          "ap50": 0.5963,
+          "ap50_95": 0.4008
         },
         {
           "class_id": 71,
           "coco_category_id": 81,
           "class_name": "sink",
-          "gt_instances": 3,
-          "ap50": 0.4185,
-          "ap50_95": 0.2595
+          "gt_instances": 38,
+          "ap50": 0.3927,
+          "ap50_95": 0.2275
         },
         {
           "class_id": 72,
           "coco_category_id": 82,
           "class_name": "refrigerator",
-          "gt_instances": 2,
-          "ap50": 0.197,
-          "ap50_95": 0.1616
+          "gt_instances": 27,
+          "ap50": 0.7307,
+          "ap50_95": 0.5267
         },
         {
           "class_id": 73,
           "coco_category_id": 84,
           "class_name": "book",
-          "gt_instances": 24,
-          "ap50": 0.262,
-          "ap50_95": 0.0956
+          "gt_instances": 219,
+          "ap50": 0.2096,
+          "ap50_95": 0.0975
         },
         {
           "class_id": 74,
           "coco_category_id": 85,
           "class_name": "clock",
-          "gt_instances": 3,
-          "ap50": 1.0,
-          "ap50_95": 0.8168
+          "gt_instances": 24,
+          "ap50": 0.3973,
+          "ap50_95": 0.2849
+        },
+        {
+          "class_id": 75,
+          "coco_category_id": 86,
+          "class_name": "vase",
+          "gt_instances": 40,
+          "ap50": 0.4315,
+          "ap50_95": 0.2649
+        },
+        {
+          "class_id": 76,
+          "coco_category_id": 87,
+          "class_name": "scissors",
+          "gt_instances": 9,
+          "ap50": 0.4479,
+          "ap50_95": 0.2782
         },
         {
           "class_id": 77,
           "coco_category_id": 88,
           "class_name": "teddy bear",
-          "gt_instances": 17,
-          "ap50": 0.6568,
-          "ap50_95": 0.4492
+          "gt_instances": 16,
+          "ap50": 0.7699,
+          "ap50_95": 0.546
+        },
+        {
+          "class_id": 78,
+          "coco_category_id": 89,
+          "class_name": "hair drier",
+          "gt_instances": 9,
+          "ap50": 0.0517,
+          "ap50_95": 0.0405
         },
         {
           "class_id": 79,
           "coco_category_id": 90,
           "class_name": "toothbrush",
-          "gt_instances": 3,
+          "gt_instances": 15,
+          "ap50": 0.1265,
+          "ap50_95": 0.0578
+        }
+      ]
+    },
+    "OpenVINO FP32": {
+      "model_size_mb": 12.24,
+      "isolated_peak_rss_mb": 393.13,
+      "rss_delta_mb": 0.0,
+      "mean_ms": 39.38,
+      "std_ms": 5.54,
+      "trial_mean_std_ms": 2.73,
+      "median_ms": 37.9,
+      "p95_ms": 49.55,
+      "fps": 25.39,
+      "speedup_vs_pytorch_fp32": 1.49,
+      "trial_means_ms": [
+        42.46,
+        37.27,
+        38.41
+      ],
+      "map50": 0.5326,
+      "map50_95": 0.389,
+      "precision": 0.6268,
+      "recall": 0.4735,
+      "operating_point": {
+        "conf_thres": 0.25,
+        "iou_thres": 0.5,
+        "true_positives": 2180,
+        "false_positives": 980,
+        "false_negatives": 2724,
+        "precision_at_op": 0.6899,
+        "recall_at_op": 0.4445,
+        "f1_at_op": 0.5407,
+        "nms_iou_thres": 0.45
+      },
+      "postprocess_mean_ms": 16.023,
+      "per_class_ap": [
+        {
+          "class_id": 0,
+          "coco_category_id": 1,
+          "class_name": "person",
+          "gt_instances": 1167,
+          "ap50": 0.7425,
+          "ap50_95": 0.5084
+        },
+        {
+          "class_id": 1,
+          "coco_category_id": 2,
+          "class_name": "bicycle",
+          "gt_instances": 44,
+          "ap50": 0.3676,
+          "ap50_95": 0.2422
+        },
+        {
+          "class_id": 2,
+          "coco_category_id": 3,
+          "class_name": "car",
+          "gt_instances": 144,
+          "ap50": 0.528,
+          "ap50_95": 0.3467
+        },
+        {
+          "class_id": 3,
+          "coco_category_id": 4,
+          "class_name": "motorcycle",
+          "gt_instances": 46,
+          "ap50": 0.5221,
+          "ap50_95": 0.2979
+        },
+        {
+          "class_id": 4,
+          "coco_category_id": 5,
+          "class_name": "airplane",
+          "gt_instances": 8,
+          "ap50": 0.9743,
+          "ap50_95": 0.8302
+        },
+        {
+          "class_id": 5,
+          "coco_category_id": 6,
+          "class_name": "bus",
+          "gt_instances": 12,
+          "ap50": 0.8456,
+          "ap50_95": 0.7582
+        },
+        {
+          "class_id": 6,
+          "coco_category_id": 7,
+          "class_name": "train",
+          "gt_instances": 11,
+          "ap50": 0.8353,
+          "ap50_95": 0.691
+        },
+        {
+          "class_id": 7,
+          "coco_category_id": 8,
+          "class_name": "truck",
+          "gt_instances": 41,
+          "ap50": 0.5265,
+          "ap50_95": 0.4067
+        },
+        {
+          "class_id": 8,
+          "coco_category_id": 9,
+          "class_name": "boat",
+          "gt_instances": 32,
+          "ap50": 0.4408,
+          "ap50_95": 0.2662
+        },
+        {
+          "class_id": 9,
+          "coco_category_id": 10,
+          "class_name": "traffic light",
+          "gt_instances": 40,
+          "ap50": 0.4834,
+          "ap50_95": 0.2788
+        },
+        {
+          "class_id": 10,
+          "coco_category_id": 11,
+          "class_name": "fire hydrant",
+          "gt_instances": 9,
+          "ap50": 0.5596,
+          "ap50_95": 0.4785
+        },
+        {
+          "class_id": 11,
+          "coco_category_id": 13,
+          "class_name": "stop sign",
+          "gt_instances": 10,
+          "ap50": 0.6667,
+          "ap50_95": 0.6314
+        },
+        {
+          "class_id": 12,
+          "coco_category_id": 14,
+          "class_name": "parking meter",
+          "gt_instances": 9,
+          "ap50": 0.7083,
+          "ap50_95": 0.6144
+        },
+        {
+          "class_id": 13,
+          "coco_category_id": 15,
+          "class_name": "bench",
+          "gt_instances": 45,
+          "ap50": 0.1526,
+          "ap50_95": 0.1102
+        },
+        {
+          "class_id": 14,
+          "coco_category_id": 16,
+          "class_name": "bird",
+          "gt_instances": 21,
+          "ap50": 0.4696,
+          "ap50_95": 0.366
+        },
+        {
+          "class_id": 15,
+          "coco_category_id": 17,
+          "class_name": "cat",
+          "gt_instances": 15,
+          "ap50": 0.8986,
+          "ap50_95": 0.6675
+        },
+        {
+          "class_id": 16,
+          "coco_category_id": 18,
+          "class_name": "dog",
+          "gt_instances": 31,
+          "ap50": 0.5683,
+          "ap50_95": 0.4793
+        },
+        {
+          "class_id": 17,
+          "coco_category_id": 19,
+          "class_name": "horse",
+          "gt_instances": 35,
+          "ap50": 0.5751,
+          "ap50_95": 0.3607
+        },
+        {
+          "class_id": 18,
+          "coco_category_id": 20,
+          "class_name": "sheep",
+          "gt_instances": 36,
+          "ap50": 0.6695,
+          "ap50_95": 0.5254
+        },
+        {
+          "class_id": 19,
+          "coco_category_id": 21,
+          "class_name": "cow",
+          "gt_instances": 25,
+          "ap50": 0.4875,
+          "ap50_95": 0.3903
+        },
+        {
+          "class_id": 20,
+          "coco_category_id": 22,
+          "class_name": "elephant",
+          "gt_instances": 16,
+          "ap50": 0.6913,
+          "ap50_95": 0.4994
+        },
+        {
+          "class_id": 21,
+          "coco_category_id": 23,
+          "class_name": "bear",
+          "gt_instances": 8,
           "ap50": 1.0,
-          "ap50_95": 0.6823
+          "ap50_95": 0.9243
+        },
+        {
+          "class_id": 22,
+          "coco_category_id": 24,
+          "class_name": "zebra",
+          "gt_instances": 18,
+          "ap50": 0.964,
+          "ap50_95": 0.8025
+        },
+        {
+          "class_id": 23,
+          "coco_category_id": 25,
+          "class_name": "giraffe",
+          "gt_instances": 17,
+          "ap50": 0.978,
+          "ap50_95": 0.8496
+        },
+        {
+          "class_id": 24,
+          "coco_category_id": 27,
+          "class_name": "backpack",
+          "gt_instances": 57,
+          "ap50": 0.2617,
+          "ap50_95": 0.1081
+        },
+        {
+          "class_id": 25,
+          "coco_category_id": 28,
+          "class_name": "umbrella",
+          "gt_instances": 27,
+          "ap50": 0.349,
+          "ap50_95": 0.2415
+        },
+        {
+          "class_id": 26,
+          "coco_category_id": 31,
+          "class_name": "handbag",
+          "gt_instances": 70,
+          "ap50": 0.2119,
+          "ap50_95": 0.0851
+        },
+        {
+          "class_id": 27,
+          "coco_category_id": 32,
+          "class_name": "tie",
+          "gt_instances": 36,
+          "ap50": 0.2785,
+          "ap50_95": 0.1406
+        },
+        {
+          "class_id": 28,
+          "coco_category_id": 33,
+          "class_name": "suitcase",
+          "gt_instances": 51,
+          "ap50": 0.4868,
+          "ap50_95": 0.305
+        },
+        {
+          "class_id": 29,
+          "coco_category_id": 34,
+          "class_name": "frisbee",
+          "gt_instances": 14,
+          "ap50": 0.7421,
+          "ap50_95": 0.543
+        },
+        {
+          "class_id": 30,
+          "coco_category_id": 35,
+          "class_name": "skis",
+          "gt_instances": 15,
+          "ap50": 0.273,
+          "ap50_95": 0.0688
+        },
+        {
+          "class_id": 31,
+          "coco_category_id": 36,
+          "class_name": "snowboard",
+          "gt_instances": 9,
+          "ap50": 0.3726,
+          "ap50_95": 0.2901
+        },
+        {
+          "class_id": 32,
+          "coco_category_id": 37,
+          "class_name": "sports ball",
+          "gt_instances": 25,
+          "ap50": 0.4403,
+          "ap50_95": 0.2908
+        },
+        {
+          "class_id": 33,
+          "coco_category_id": 38,
+          "class_name": "kite",
+          "gt_instances": 53,
+          "ap50": 0.5349,
+          "ap50_95": 0.3519
+        },
+        {
+          "class_id": 34,
+          "coco_category_id": 39,
+          "class_name": "baseball bat",
+          "gt_instances": 15,
+          "ap50": 0.5051,
+          "ap50_95": 0.3304
+        },
+        {
+          "class_id": 35,
+          "coco_category_id": 40,
+          "class_name": "baseball glove",
+          "gt_instances": 23,
+          "ap50": 0.5912,
+          "ap50_95": 0.3509
+        },
+        {
+          "class_id": 36,
+          "coco_category_id": 41,
+          "class_name": "skateboard",
+          "gt_instances": 9,
+          "ap50": 0.9703,
+          "ap50_95": 0.738
+        },
+        {
+          "class_id": 37,
+          "coco_category_id": 42,
+          "class_name": "surfboard",
+          "gt_instances": 10,
+          "ap50": 0.5186,
+          "ap50_95": 0.3997
+        },
+        {
+          "class_id": 38,
+          "coco_category_id": 43,
+          "class_name": "tennis racket",
+          "gt_instances": 12,
+          "ap50": 0.6036,
+          "ap50_95": 0.4179
+        },
+        {
+          "class_id": 39,
+          "coco_category_id": 44,
+          "class_name": "bottle",
+          "gt_instances": 224,
+          "ap50": 0.4254,
+          "ap50_95": 0.2818
+        },
+        {
+          "class_id": 40,
+          "coco_category_id": 46,
+          "class_name": "wine glass",
+          "gt_instances": 74,
+          "ap50": 0.3233,
+          "ap50_95": 0.2229
+        },
+        {
+          "class_id": 41,
+          "coco_category_id": 47,
+          "class_name": "cup",
+          "gt_instances": 196,
+          "ap50": 0.4753,
+          "ap50_95": 0.335
+        },
+        {
+          "class_id": 42,
+          "coco_category_id": 48,
+          "class_name": "fork",
+          "gt_instances": 50,
+          "ap50": 0.3188,
+          "ap50_95": 0.2235
+        },
+        {
+          "class_id": 43,
+          "coco_category_id": 49,
+          "class_name": "knife",
+          "gt_instances": 74,
+          "ap50": 0.1826,
+          "ap50_95": 0.1032
+        },
+        {
+          "class_id": 44,
+          "coco_category_id": 50,
+          "class_name": "spoon",
+          "gt_instances": 69,
+          "ap50": 0.0732,
+          "ap50_95": 0.0403
+        },
+        {
+          "class_id": 45,
+          "coco_category_id": 51,
+          "class_name": "bowl",
+          "gt_instances": 161,
+          "ap50": 0.5031,
+          "ap50_95": 0.3517
+        },
+        {
+          "class_id": 46,
+          "coco_category_id": 52,
+          "class_name": "banana",
+          "gt_instances": 73,
+          "ap50": 0.4304,
+          "ap50_95": 0.2877
+        },
+        {
+          "class_id": 47,
+          "coco_category_id": 53,
+          "class_name": "apple",
+          "gt_instances": 54,
+          "ap50": 0.2189,
+          "ap50_95": 0.1446
+        },
+        {
+          "class_id": 48,
+          "coco_category_id": 54,
+          "class_name": "sandwich",
+          "gt_instances": 51,
+          "ap50": 0.3683,
+          "ap50_95": 0.2495
+        },
+        {
+          "class_id": 49,
+          "coco_category_id": 55,
+          "class_name": "orange",
+          "gt_instances": 53,
+          "ap50": 0.2952,
+          "ap50_95": 0.1732
+        },
+        {
+          "class_id": 50,
+          "coco_category_id": 56,
+          "class_name": "broccoli",
+          "gt_instances": 65,
+          "ap50": 0.4639,
+          "ap50_95": 0.2802
+        },
+        {
+          "class_id": 51,
+          "coco_category_id": 57,
+          "class_name": "carrot",
+          "gt_instances": 65,
+          "ap50": 0.3901,
+          "ap50_95": 0.2605
+        },
+        {
+          "class_id": 52,
+          "coco_category_id": 58,
+          "class_name": "hot dog",
+          "gt_instances": 14,
+          "ap50": 0.5911,
+          "ap50_95": 0.4974
+        },
+        {
+          "class_id": 53,
+          "coco_category_id": 59,
+          "class_name": "pizza",
+          "gt_instances": 51,
+          "ap50": 0.5284,
+          "ap50_95": 0.4163
+        },
+        {
+          "class_id": 54,
+          "coco_category_id": 60,
+          "class_name": "donut",
+          "gt_instances": 45,
+          "ap50": 0.6831,
+          "ap50_95": 0.5602
+        },
+        {
+          "class_id": 55,
+          "coco_category_id": 61,
+          "class_name": "cake",
+          "gt_instances": 58,
+          "ap50": 0.2625,
+          "ap50_95": 0.1582
+        },
+        {
+          "class_id": 56,
+          "coco_category_id": 62,
+          "class_name": "chair",
+          "gt_instances": 316,
+          "ap50": 0.4715,
+          "ap50_95": 0.3246
+        },
+        {
+          "class_id": 57,
+          "coco_category_id": 63,
+          "class_name": "couch",
+          "gt_instances": 49,
+          "ap50": 0.5744,
+          "ap50_95": 0.4482
+        },
+        {
+          "class_id": 58,
+          "coco_category_id": 64,
+          "class_name": "potted plant",
+          "gt_instances": 52,
+          "ap50": 0.479,
+          "ap50_95": 0.2312
+        },
+        {
+          "class_id": 59,
+          "coco_category_id": 65,
+          "class_name": "bed",
+          "gt_instances": 20,
+          "ap50": 0.678,
+          "ap50_95": 0.5406
+        },
+        {
+          "class_id": 60,
+          "coco_category_id": 67,
+          "class_name": "dining table",
+          "gt_instances": 123,
+          "ap50": 0.4841,
+          "ap50_95": 0.3191
+        },
+        {
+          "class_id": 61,
+          "coco_category_id": 70,
+          "class_name": "toilet",
+          "gt_instances": 8,
+          "ap50": 0.9385,
+          "ap50_95": 0.8373
+        },
+        {
+          "class_id": 62,
+          "coco_category_id": 72,
+          "class_name": "tv",
+          "gt_instances": 54,
+          "ap50": 0.8257,
+          "ap50_95": 0.6615
+        },
+        {
+          "class_id": 63,
+          "coco_category_id": 73,
+          "class_name": "laptop",
+          "gt_instances": 36,
+          "ap50": 0.7,
+          "ap50_95": 0.5956
+        },
+        {
+          "class_id": 64,
+          "coco_category_id": 74,
+          "class_name": "mouse",
+          "gt_instances": 25,
+          "ap50": 0.7977,
+          "ap50_95": 0.563
+        },
+        {
+          "class_id": 65,
+          "coco_category_id": 75,
+          "class_name": "remote",
+          "gt_instances": 42,
+          "ap50": 0.3234,
+          "ap50_95": 0.2124
+        },
+        {
+          "class_id": 66,
+          "coco_category_id": 76,
+          "class_name": "keyboard",
+          "gt_instances": 33,
+          "ap50": 0.7439,
+          "ap50_95": 0.5567
+        },
+        {
+          "class_id": 67,
+          "coco_category_id": 77,
+          "class_name": "cell phone",
+          "gt_instances": 32,
+          "ap50": 0.3632,
+          "ap50_95": 0.2798
+        },
+        {
+          "class_id": 68,
+          "coco_category_id": 78,
+          "class_name": "microwave",
+          "gt_instances": 24,
+          "ap50": 0.6098,
+          "ap50_95": 0.4839
+        },
+        {
+          "class_id": 69,
+          "coco_category_id": 79,
+          "class_name": "oven",
+          "gt_instances": 41,
+          "ap50": 0.5853,
+          "ap50_95": 0.4037
+        },
+        {
+          "class_id": 70,
+          "coco_category_id": 80,
+          "class_name": "toaster",
+          "gt_instances": 9,
+          "ap50": 0.5892,
+          "ap50_95": 0.4074
+        },
+        {
+          "class_id": 71,
+          "coco_category_id": 81,
+          "class_name": "sink",
+          "gt_instances": 38,
+          "ap50": 0.3994,
+          "ap50_95": 0.2198
+        },
+        {
+          "class_id": 72,
+          "coco_category_id": 82,
+          "class_name": "refrigerator",
+          "gt_instances": 27,
+          "ap50": 0.7468,
+          "ap50_95": 0.5567
+        },
+        {
+          "class_id": 73,
+          "coco_category_id": 84,
+          "class_name": "book",
+          "gt_instances": 219,
+          "ap50": 0.1973,
+          "ap50_95": 0.0917
+        },
+        {
+          "class_id": 74,
+          "coco_category_id": 85,
+          "class_name": "clock",
+          "gt_instances": 24,
+          "ap50": 0.4303,
+          "ap50_95": 0.3049
+        },
+        {
+          "class_id": 75,
+          "coco_category_id": 86,
+          "class_name": "vase",
+          "gt_instances": 40,
+          "ap50": 0.4271,
+          "ap50_95": 0.2671
+        },
+        {
+          "class_id": 76,
+          "coco_category_id": 87,
+          "class_name": "scissors",
+          "gt_instances": 9,
+          "ap50": 0.4487,
+          "ap50_95": 0.2955
+        },
+        {
+          "class_id": 77,
+          "coco_category_id": 88,
+          "class_name": "teddy bear",
+          "gt_instances": 16,
+          "ap50": 0.7977,
+          "ap50_95": 0.546
+        },
+        {
+          "class_id": 78,
+          "coco_category_id": 89,
+          "class_name": "hair drier",
+          "gt_instances": 9,
+          "ap50": 0.0866,
+          "ap50_95": 0.0671
+        },
+        {
+          "class_id": 79,
+          "coco_category_id": 90,
+          "class_name": "toothbrush",
+          "gt_instances": 15,
+          "ap50": 0.179,
+          "ap50_95": 0.1031
         }
       ]
     }
   },
   "onnx_fp32_vs_int8": {
-    "map50_diff_pp": -0.47,
-    "map50_rel_pct": -0.77,
-    "map50_95_diff_pp": -0.14,
-    "map50_95_rel_pct": -0.3,
-    "precision_diff_pp": -0.29,
-    "recall_diff_pp": -0.97,
-    "latency_mean_change_pct": -21.97,
-    "speedup_int8_vs_onnx_fp32": 1.28,
+    "map50_diff_pp": -1.31,
+    "map50_rel_pct": -2.46,
+    "map50_95_diff_pp": -1.3,
+    "map50_95_rel_pct": -3.34,
+    "precision_diff_pp": -1.51,
+    "recall_diff_pp": -1.33,
+    "latency_mean_change_pct": -22.37,
+    "speedup_int8_vs_onnx_fp32": 1.29,
     "size_reduction_pct": -71.57,
     "compression_ratio": 3.52
   },
   "paired_bootstrap": {
     "n_resamples": 1000,
-    "n_images": 64,
+    "n_images": 500,
     "seed": 42,
     "map50": {
-      "delta_pp": -0.466,
-      "ci95_low_pp": -3.252,
-      "ci95_high_pp": 1.528,
-      "p_value": 0.5235
+      "delta_pp": -1.311,
+      "ci95_low_pp": -2.015,
+      "ci95_high_pp": -0.63,
+      "p_value": 0.002
     },
     "map50_95": {
-      "delta_pp": -0.139,
-      "ci95_low_pp": -1.567,
-      "ci95_high_pp": 1.579,
-      "p_value": 0.9391
+      "delta_pp": -1.296,
+      "ci95_low_pp": -1.911,
+      "ci95_high_pp": -0.724,
+      "p_value": 0.002
     }
   },
   "sqnr_sensitivity": {
@@ -1624,54 +2846,54 @@
     "matched_tensors": 153,
     "lowest_sqnr_layers": [
       {
-        "tensor": "/model.21/Slice_output_0",
-        "xmodel_sqnr_db": 9.06,
-        "qdq_sqnr_db": 30.2
-      },
-      {
-        "tensor": "/model.8/Slice_output_0",
-        "xmodel_sqnr_db": 9.12,
-        "qdq_sqnr_db": 32.76
-      },
-      {
         "tensor": "/model.18/Slice_output_0",
-        "xmodel_sqnr_db": 9.27,
-        "qdq_sqnr_db": 30.57
+        "xmodel_sqnr_db": 8.82,
+        "qdq_sqnr_db": 31.25
       },
       {
-        "tensor": "/model.6/Slice_output_0",
-        "xmodel_sqnr_db": 9.36,
-        "qdq_sqnr_db": 36.38
+        "tensor": "/model.21/Slice_output_0",
+        "xmodel_sqnr_db": 9.25,
+        "qdq_sqnr_db": 30.31
       },
       {
         "tensor": "/model.8/cv2/act/Mul_output_0",
-        "xmodel_sqnr_db": 9.67,
-        "qdq_sqnr_db": 30.33
+        "xmodel_sqnr_db": 9.32,
+        "qdq_sqnr_db": 30.5
       },
       {
-        "tensor": "/model.7/act/Mul_output_0",
-        "xmodel_sqnr_db": 10.0,
-        "qdq_sqnr_db": 29.67
+        "tensor": "/model.8/Slice_output_0",
+        "xmodel_sqnr_db": 9.39,
+        "qdq_sqnr_db": 32.82
+      },
+      {
+        "tensor": "/model.6/Slice_output_0",
+        "xmodel_sqnr_db": 9.41,
+        "qdq_sqnr_db": 36.09
       },
       {
         "tensor": "/model.2/m.0/cv2/conv/Conv_output_0",
-        "xmodel_sqnr_db": 10.36,
-        "qdq_sqnr_db": 29.96
+        "xmodel_sqnr_db": 10.16,
+        "qdq_sqnr_db": 29.53
       },
       {
-        "tensor": "/model.6/m.0/cv1/act/Mul_output_0",
-        "xmodel_sqnr_db": 10.37,
-        "qdq_sqnr_db": 32.78
+        "tensor": "/model.21/cv2/act/Mul_output_0",
+        "xmodel_sqnr_db": 10.23,
+        "qdq_sqnr_db": 28.42
       },
       {
-        "tensor": "/model.4/Slice_output_0",
-        "xmodel_sqnr_db": 10.65,
-        "qdq_sqnr_db": 36.56
+        "tensor": "/model.7/act/Mul_output_0",
+        "xmodel_sqnr_db": 10.24,
+        "qdq_sqnr_db": 29.88
       },
       {
         "tensor": "/model.8/Concat_output_0",
-        "xmodel_sqnr_db": 10.67,
-        "qdq_sqnr_db": 31.46
+        "xmodel_sqnr_db": 10.55,
+        "qdq_sqnr_db": 31.43
+      },
+      {
+        "tensor": "/model.4/Slice_output_0",
+        "xmodel_sqnr_db": 10.62,
+        "qdq_sqnr_db": 36.31
       }
     ]
   },
@@ -1683,12 +2905,12 @@
       "quant_format": "qdq",
       "status": "ok",
       "model_size_mb": 3.4,
-      "mean_ms": 31.02,
-      "fps": 32.24,
-      "map50": 0.5739,
-      "map50_95": 0.4375,
-      "map50_diff_pp": -3.57,
-      "map50_95_diff_pp": -2.38
+      "mean_ms": 38.48,
+      "fps": 25.99,
+      "map50": 0.5038,
+      "map50_95": 0.3651,
+      "map50_diff_pp": -2.88,
+      "map50_95_diff_pp": -2.39
     },
     {
       "variant": "Per-Channel MinMax QDQ",
@@ -1697,12 +2919,12 @@
       "quant_format": "qdq",
       "status": "ok",
       "model_size_mb": 3.48,
-      "mean_ms": 27.42,
-      "fps": 36.47,
-      "map50": 0.6049,
-      "map50_95": 0.4599,
-      "map50_diff_pp": -0.47,
-      "map50_95_diff_pp": -0.14
+      "mean_ms": 28.46,
+      "fps": 35.13,
+      "map50": 0.5195,
+      "map50_95": 0.376,
+      "map50_diff_pp": -1.31,
+      "map50_95_diff_pp": -1.3
     },
     {
       "variant": "Per-Channel Entropy QDQ",
@@ -1711,12 +2933,12 @@
       "quant_format": "qdq",
       "status": "ok",
       "model_size_mb": 3.48,
-      "mean_ms": 36.35,
-      "fps": 27.51,
-      "map50": 0.6049,
-      "map50_95": 0.4599,
-      "map50_diff_pp": -0.47,
-      "map50_95_diff_pp": -0.14
+      "mean_ms": 38.75,
+      "fps": 25.81,
+      "map50": 0.5195,
+      "map50_95": 0.376,
+      "map50_diff_pp": -1.31,
+      "map50_95_diff_pp": -1.3
     },
     {
       "variant": "Per-Channel MinMax QOperator",
@@ -1725,12 +2947,12 @@
       "quant_format": "qoperator",
       "status": "ok",
       "model_size_mb": 3.37,
-      "mean_ms": 30.22,
-      "fps": 33.09,
-      "map50": 0.6107,
-      "map50_95": 0.4592,
-      "map50_diff_pp": 0.11,
-      "map50_95_diff_pp": -0.21
+      "mean_ms": 32.87,
+      "fps": 30.43,
+      "map50": 0.519,
+      "map50_95": 0.3778,
+      "map50_diff_pp": -1.36,
+      "map50_95_diff_pp": -1.12
     }
   ],
   "dynamic_batching": [
@@ -1738,109 +2960,109 @@
       "batch_size": 1,
       "onnx_fp32": {
         "supported": true,
-        "batch_ms": 28.68,
-        "per_image_ms": 28.68,
-        "fps": 34.87
+        "batch_ms": 29.24,
+        "per_image_ms": 29.24,
+        "fps": 34.2
       },
       "onnx_int8": {
         "supported": true,
-        "batch_ms": 25.01,
-        "per_image_ms": 25.01,
-        "fps": 39.98
+        "batch_ms": 28.61,
+        "per_image_ms": 28.61,
+        "fps": 34.95
       }
     },
     {
       "batch_size": 4,
       "onnx_fp32": {
         "supported": true,
-        "batch_ms": 124.43,
-        "per_image_ms": 31.11,
-        "fps": 32.15
+        "batch_ms": 127.19,
+        "per_image_ms": 31.8,
+        "fps": 31.45
       },
       "onnx_int8": {
         "supported": true,
-        "batch_ms": 109.91,
-        "per_image_ms": 27.48,
-        "fps": 36.39
+        "batch_ms": 110.52,
+        "per_image_ms": 27.63,
+        "fps": 36.19
       }
     },
     {
       "batch_size": 8,
       "onnx_fp32": {
         "supported": true,
-        "batch_ms": 266.79,
-        "per_image_ms": 33.35,
-        "fps": 29.99
+        "batch_ms": 299.03,
+        "per_image_ms": 37.38,
+        "fps": 26.75
       },
       "onnx_int8": {
         "supported": true,
-        "batch_ms": 247.51,
-        "per_image_ms": 30.94,
-        "fps": 32.32
+        "batch_ms": 304.81,
+        "per_image_ms": 38.1,
+        "fps": 26.25
       }
     }
   ],
   "thread_sweep": [
     {
       "threads": 1,
-      "mean_ms": 52.79,
-      "p95_ms": 55.9,
-      "fps": 18.94
+      "mean_ms": 60.95,
+      "p95_ms": 64.54,
+      "fps": 16.41
     },
     {
       "threads": 2,
-      "mean_ms": 33.94,
-      "p95_ms": 36.34,
-      "fps": 29.46
+      "mean_ms": 34.52,
+      "p95_ms": 37.51,
+      "fps": 28.97
     },
     {
       "threads": 4,
-      "mean_ms": 24.85,
-      "p95_ms": 27.53,
-      "fps": 40.24
+      "mean_ms": 29.26,
+      "p95_ms": 31.55,
+      "fps": 34.18
     },
     {
       "threads": 8,
-      "mean_ms": 23.64,
-      "p95_ms": 26.67,
-      "fps": 42.3
+      "mean_ms": 28.54,
+      "p95_ms": 31.94,
+      "fps": 35.03
     }
   ],
   "operator_profile": [
     {
       "op_name": "QLinearConv",
-      "total_ms": 48.53,
-      "mean_ms_per_frame": 9.71,
-      "share_pct": 30.16,
+      "total_ms": 55.78,
+      "mean_ms_per_frame": 11.16,
+      "share_pct": 30.27,
       "invocations": 315
     },
     {
       "op_name": "DequantizeLinear",
-      "total_ms": 33.25,
-      "mean_ms_per_frame": 6.65,
-      "share_pct": 20.66,
+      "total_ms": 37.07,
+      "mean_ms_per_frame": 7.41,
+      "share_pct": 20.12,
       "invocations": 620
     },
     {
-      "op_name": "QuantizeLinear",
-      "total_ms": 12.71,
-      "mean_ms_per_frame": 2.54,
-      "share_pct": 7.9,
-      "invocations": 345
-    },
-    {
       "op_name": "Softmax",
-      "total_ms": 12.64,
-      "mean_ms_per_frame": 2.53,
-      "share_pct": 7.86,
+      "total_ms": 16.65,
+      "mean_ms_per_frame": 3.33,
+      "share_pct": 9.03,
       "invocations": 5
     },
     {
       "op_name": "Mul",
-      "total_ms": 12.6,
-      "mean_ms_per_frame": 2.52,
-      "share_pct": 7.83,
+      "total_ms": 14.13,
+      "mean_ms_per_frame": 2.83,
+      "share_pct": 7.67,
       "invocations": 335
+    },
+    {
+      "op_name": "QuantizeLinear",
+      "total_ms": 14.11,
+      "mean_ms_per_frame": 2.82,
+      "share_pct": 7.66,
+      "invocations": 345
     }
   ]
 }

@@ -2076,6 +2076,14 @@ def test_paired_bootstrap_ci_and_val2017_stratified_loader(tmp_path: Path) -> No
     assert coco_boot["map50"]["delta_pp"] < -40.0
     assert coco_boot["map50_95"]["p_value"] < 0.05
 
+    # Multi-category 4-areaRng packing (official pycocotools layout) must index areaRng=0 cleanly per class
+    multi_cat_base = eval_base + ([None] * 30) + eval_base + ([None] * 30)
+    multi_cat_cand = eval_cand + ([None] * 30) + eval_cand + ([None] * 30)
+    multi_boot = paired_bootstrap_coco_eval_imgs(
+        multi_cat_base, multi_cat_cand, img_ids=[100 + i for i in range(10)], cat_ids=[1, 2], n_resamples=100, seed=11
+    )
+    assert abs(multi_boot["map50"]["delta_pp"] - coco_boot["map50"]["delta_pp"]) < 1e-6
+
     # Stratified val2017 selection + COCO91 -> COCO80 loading
     val_dir = tmp_path / "val2017"
     val_dir.mkdir()

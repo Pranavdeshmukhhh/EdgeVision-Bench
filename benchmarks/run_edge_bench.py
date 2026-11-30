@@ -158,7 +158,9 @@ def _rss_probe_worker(
             for _ in range(3):
                 _ = sess.run(None, {inp: tensor})
         elif backend_kind == "openvino":
-            runner_info = build_openvino_runner(Path(model_path_str), intra_threads=intra_threads)
+            runner_info = build_openvino_runner(
+                Path(model_path_str), intra_threads=intra_threads, imgsz=imgsz
+            )
             if runner_info is not None:
                 run_fn, _ = runner_info
                 for _ in range(3):
@@ -469,10 +471,15 @@ def resolve_benchmark_dataset(
 ) -> tuple[list[GroundTruthImage], dict[str, Any]]:
     """Resolve unseen COCO val2017 when downloaded/requested, or fall back cleanly to COCO128 [64:]."""
     if dataset == "val2017":
-        if val2017_images_dir.is_dir() and val2017_ann_file.is_file():
+        resolved_val_dir = val2017_images_dir
+        if not resolved_val_dir.is_dir():
+            alt_dir = val2017_images_dir.parent / "images" / "val2017"
+            if alt_dir.is_dir():
+                resolved_val_dir = alt_dir
+        if resolved_val_dir.is_dir() and val2017_ann_file.is_file():
             target_n = max_images if max_images is not None else eval_images
             gt, ds_meta = load_coco_val2017_ground_truth(
-                val2017_images_dir,
+                resolved_val_dir,
                 val2017_ann_file,
                 num_images=target_n,
                 seed=seed,
@@ -788,6 +795,8 @@ def evaluate_with_pycocotools(
     detections_per_image: Sequence[list[Detection]],
     ground_truth: Sequence[GroundTruthImage],
     ann_file: Path,
+    *,
+    coco_gt: Any = None,
 ) -> dict[str, Any] | None:
     """Evaluate predictions via official pycocotools COCOeval when pycocotools + JSON are present."""
     if importlib.util.find_spec("pycocotools") is None or not ann_file.is_file():
@@ -795,7 +804,7 @@ def evaluate_with_pycocotools(
     from pycocotools.coco import COCO
     from pycocotools.cocoeval import COCOeval
 
-    coco_gt = COCO(str(ann_file))
+    gt_api = coco_gt if coco_gt is not None else COCO(str(ann_file))
     img_ids = [int(g.image_id) for g in ground_truth]
     coco_results: list[dict[str, Any]] = []
     for gt, dets in zip(ground_truth, detections_per_image, strict=True):
@@ -808,8 +817,8 @@ def evaluate_with_pycocotools(
                 "score": float(det.confidence),
             })
 
-    coco_dt = coco_gt.loadRes(coco_results) if coco_results else COCO()
-    evaluator = COCOeval(coco_gt, coco_dt, iouType="bbox")
+    coco_dt = gt_api.loadRes(coco_results) if coco_results else COCO()
+    evaluator = COCOeval(gt_api, coco_dt, iouType="bbox")
     evaluator.params.imgIds = img_ids
     evaluator.evaluate()
     evaluator.accumulate()
@@ -831,6 +840,7 @@ class _CategoryMatchTable:
     gt_per_img: np.ndarray
     det_img_idx: np.ndarray
     det_tp: np.ndarray  # shape (num_dets, num_ious)
+    det_not_ignored: np.ndarray | None = None  # shape (num_dets, num_ious)
 
 
 def _weighted_map_for_tables(
@@ -861,7 +871,10 @@ def _weighted_map_for_tables(
         dw_act = dw[active]
         tp_mat = tbl.det_tp[active]  # bool (K, I)
         tp_cum = np.cumsum(dw_act[:, None] * tp_mat, axis=0)
-        tot_cum = np.cumsum(dw_act)[:, None]
+        if tbl.det_not_ignored is not None:
+            tot_cum = np.cumsum(dw_act[:, None] * tbl.det_not_ignored[active], axis=0)
+        else:
+            tot_cum = np.cumsum(dw_act)[:, None]
         rec = tp_cum / npos
         prec = tp_cum / np.maximum(tot_cum, 1e-12)
         mprec = np.maximum.accumulate(prec[::-1, :], axis=0)[::-1, :]
@@ -993,6 +1006,7 @@ def _build_tables_from_coco_eval_imgs(
 ) -> list[_CategoryMatchTable]:
     n_images = len(img_ids)
     n_cats = len(cat_ids)
+    n_areas = max(1, len(eval_imgs) // max(1, n_cats * n_images))
     img_idx_by_id = {int(iid): idx for idx, iid in enumerate(img_ids)}
     tables: list[_CategoryMatchTable] = []
 
@@ -1001,9 +1015,10 @@ def _build_tables_from_coco_eval_imgs(
         scores_list: list[np.ndarray] = []
         img_idxs_list: list[np.ndarray] = []
         tps_list: list[np.ndarray] = []
+        not_ign_list: list[np.ndarray] = []
 
         # COCOeval.evalImgs packs areaRng index 0 (all) in [c_idx * n_areas * n_imgs + i]
-        base_offset = c_idx * n_images
+        base_offset = c_idx * n_areas * n_images
         for i_idx in range(n_images):
             ev = eval_imgs[base_offset + i_idx] if (base_offset + i_idx) < len(eval_imgs) else None
             if not ev:
@@ -1017,12 +1032,14 @@ def _build_tables_from_coco_eval_imgs(
             dt_ignore = np.asarray(ev.get("dtIgnore", np.zeros_like(dt_matches)), dtype=bool)
             if dt_scores.size == 0 or dt_matches.size == 0:
                 continue
-            valid_dt = (dt_matches.T > 0) & (~dt_ignore.T)
-            not_ignored = ~np.all(dt_ignore.T, axis=1)
-            if np.any(not_ignored):
-                scores_list.append(dt_scores[not_ignored])
-                img_idxs_list.append(np.full(int(np.sum(not_ignored)), mapped_idx, dtype=np.int64))
-                tps_list.append(valid_dt[not_ignored])
+            not_ignored_mat = ~dt_ignore.T
+            valid_dt = (dt_matches.T > 0) & not_ignored_mat
+            keep_mask = np.any(not_ignored_mat, axis=1)
+            if np.any(keep_mask):
+                scores_list.append(dt_scores[keep_mask])
+                img_idxs_list.append(np.full(int(np.sum(keep_mask)), mapped_idx, dtype=np.int64))
+                tps_list.append(valid_dt[keep_mask])
+                not_ign_list.append(not_ignored_mat[keep_mask])
 
         if np.sum(gt_per_img) == 0 and not scores_list:
             continue
@@ -1031,10 +1048,12 @@ def _build_tables_from_coco_eval_imgs(
             order = np.argsort(-all_scores, kind="mergesort")
             det_img_idx = np.concatenate(img_idxs_list)[order]
             det_tp = np.vstack(tps_list)[order]
+            det_not_ignored = np.vstack(not_ign_list)[order]
         else:
             det_img_idx = np.zeros((0,), dtype=np.int64)
             det_tp = np.zeros((0, 10), dtype=bool)
-        tables.append(_CategoryMatchTable(gt_per_img, det_img_idx, det_tp))
+            det_not_ignored = np.zeros((0, 10), dtype=bool)
+        tables.append(_CategoryMatchTable(gt_per_img, det_img_idx, det_tp, det_not_ignored))
     return tables
 
 
@@ -1070,6 +1089,7 @@ def build_openvino_runner(
     fp32_path: Path,
     *,
     intra_threads: int = 4,
+    imgsz: int = 640,
 ) -> tuple[Callable[[np.ndarray], Any], dict[str, Any]] | None:
     """Build optional OpenVINO FP32 inference callable (with ORT_DISABLE_ALL for ORT OpenVINO EP)."""
     kind = detect_openvino_backend()
@@ -1091,15 +1111,20 @@ def build_openvino_runner(
         import openvino as ov
 
         core = ov.Core()
+        ov_model = core.read_model(str(fp32_path))
+        ov_model.reshape([1, 3, imgsz, imgsz])
         compiled = core.compile_model(
-            str(fp32_path),
+            ov_model,
             "CPU",
-            {"INFERENCE_NUM_THREADS": str(intra_threads)},
+            {
+                "INFERENCE_NUM_THREADS": str(intra_threads),
+                "PERFORMANCE_HINT": "LATENCY",
+            },
         )
         out_port = compiled.output(0)
         return (
             lambda x: compiled([x])[out_port],
-            {"mode": "native openvino.Core", "device": "CPU"},
+            {"mode": "native openvino.Core", "device": "CPU", "shape": [1, 3, imgsz, imgsz]},
         )
     return None
 
@@ -1117,6 +1142,8 @@ def run_quantization_ablation(
     fp32_map50: float,
     fp32_map50_95: float,
     baseline_int8_stats: dict[str, Any],
+    ann_path: Path | None = None,
+    coco_gt: Any = None,
 ) -> list[dict[str, Any]]:
     """Run 4-way quantization ablation across per-tensor/per-channel MinMax/Entropy and QDQ/QOperator."""
     from onnxruntime.quantization import CalibrationMethod, QuantFormat
@@ -1130,6 +1157,7 @@ def run_quantization_ablation(
     rows: list[dict[str, Any]] = []
     sess_opts = build_ort_session_options(intra_threads=intra_threads)
     warmup_n = min(4, len(tensors))
+    use_pycoco = ann_path is not None and importlib.util.find_spec("pycocotools") is not None
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_dir = Path(tmpdir)
@@ -1180,7 +1208,17 @@ def run_quantization_ablation(
                     outs.append(_extract_raw_array(raw))
                 del sess
 
-                acc = evaluate_coco_detections(outs, metas, ground_truth)
+                acc = evaluate_coco_detections(
+                    outs, metas, ground_truth, return_matches=use_pycoco
+                )
+                if use_pycoco and ann_path is not None and acc.get("detections_for_map") is not None:
+                    pycoco_res = evaluate_with_pycocotools(
+                        acc["detections_for_map"], ground_truth, ann_path, coco_gt=coco_gt
+                    )
+                    if pycoco_res is not None:
+                        acc["map50"] = pycoco_res["map50"]
+                        acc["map50_95"] = pycoco_res["map50_95"]
+
                 mean_ms = float(np.mean(lat_ms))
                 fps = 1000.0 / mean_ms if mean_ms > 0 else 0.0
                 rows.append({
@@ -1463,7 +1501,7 @@ def render_pareto_svg(data: dict[str, Any]) -> str:
     default_offsets: dict[str, tuple[float, float, str]] = {
         "PyTorch FP32": (12.0, 34.0, "start"),
         "ONNX FP32": (0.0, -30.0, "middle"),
-        "OpenVINO FP32": (12.0, -28.0, "start"),
+        "OpenVINO FP32": (-12.0, -28.0, "end"),
         "ONNX Static INT8": (-14.0, 30.0, "end"),
     }
     placed_boxes: list[tuple[float, float, float, float]] = []
@@ -1603,7 +1641,7 @@ def run_benchmark(
     pareto_svg_path: Path = Path("benchmarks/pareto_chart.svg"),
     dataset: str = "coco128",
     eval_images: int = 500,
-    val2017_dir: Path = Path("datasets/coco/images/val2017"),
+    val2017_dir: Path = Path("datasets/coco/val2017"),
     val2017_ann: Path = Path("datasets/coco/annotations/instances_val2017.json"),
     run_ablation: bool | None = None,
     run_sqnr: bool | None = None,
@@ -1739,7 +1777,7 @@ def run_benchmark(
         "ONNX FP32": infer_onnx_fp32,
         "ONNX Static INT8": infer_onnx_int8,
     }
-    ov_runner = build_openvino_runner(fp32_path, intra_threads=ort_intra_threads)
+    ov_runner = build_openvino_runner(fp32_path, intra_threads=ort_intra_threads, imgsz=imgsz)
     openvino_info: dict[str, Any] = {"enabled": False, "status": "skipped (not installed)"}
     if ov_runner is not None:
         ov_fn, ov_meta = ov_runner
@@ -1832,12 +1870,18 @@ def run_benchmark(
     }
 
     ann_path = Path(ds_meta["ann_file"]) if ds_meta.get("ann_file") else None
+    coco_gt_shared: Any = None
     coco_eval_by_backend: dict[str, dict[str, Any]] = {}
     if ann_path is not None and importlib.util.find_spec("pycocotools") is not None:
+        from pycocotools.coco import COCO
+
+        coco_gt_shared = COCO(str(ann_path))
         for name in backend_names:
             dets = eval_with_matches[name].get("detections_for_map")
             if dets is not None:
-                res = evaluate_with_pycocotools(dets, ground_truth, ann_path)
+                res = evaluate_with_pycocotools(
+                    dets, ground_truth, ann_path, coco_gt=coco_gt_shared
+                )
                 if res is not None:
                     coco_eval_by_backend[name] = res
                     eval_with_matches[name]["map50"] = res["map50"]
@@ -1971,6 +2015,8 @@ def run_benchmark(
             fp32_map50=fp32_s["map50"],
             fp32_map50_95=fp32_s["map50_95"],
             baseline_int8_stats=int8_s,
+            ann_path=ann_path,
+            coco_gt=coco_gt_shared,
         )
         if do_ablation
         else []
@@ -2187,6 +2233,16 @@ def render_results_markdown(data: dict[str, Any]) -> str:
         )
     summary_table = "\n".join(summary_rows)
 
+    ov_header = " OpenVINO FP32 |" if b_ov is not None else ""
+    ov_align = " :---: |" if b_ov is not None else ""
+    ov_size = f" {b_ov['model_size_mb']:.2f} |" if b_ov is not None else ""
+    ov_rss = f" {b_ov.get('isolated_peak_rss_mb', 0.0):.2f} |" if b_ov is not None else ""
+    ov_mean = f" {b_ov['mean_ms']:.2f} |" if b_ov is not None else ""
+    ov_med = f" {b_ov['median_ms']:.2f} |" if b_ov is not None else ""
+    ov_p95 = f" {b_ov['p95_ms']:.2f} |" if b_ov is not None else ""
+    ov_fps = f" {b_ov['fps']:.2f} |" if b_ov is not None else ""
+    ov_post = f" {b_ov['postprocess_mean_ms']:.3f} |" if b_ov is not None else ""
+
     return f"""# EdgeVision-Bench — Reproducible Inference Benchmark Report
 
 Generated (UTC): `{env['timestamp_utc']}` | Git Commit: `{git_commit}`
@@ -2288,15 +2344,15 @@ Generated (UTC): `{env['timestamp_utc']}` | Git Commit: `{git_commit}`
 
 ## 8. Latency, Micro-Benchmarks & Quantization Sensitivity Analysis
 
-| Metric | PyTorch FP32 | ONNX FP32 | ONNX Static INT8 | INT8 vs ONNX FP32 |
-| :--- | :---: | :---: | :---: | :---: |
-| **Model Size (MB)** | {b_pt['model_size_mb']:.2f} | {b_fp32['model_size_mb']:.2f} | {b_int8['model_size_mb']:.2f} | {cmp['size_reduction_pct']:+.2f}% ({cmp['compression_ratio']:.2f}x smaller) |
-| **Isolated Peak RSS (MB)** | {b_pt.get('isolated_peak_rss_mb', 0.0):.2f} | {b_fp32.get('isolated_peak_rss_mb', 0.0):.2f} | {b_int8.get('isolated_peak_rss_mb', 0.0):.2f} | Process-isolated |
-| **Mean Latency (ms)** | {b_pt['mean_ms']:.2f} | {b_fp32['mean_ms']:.2f} | {b_int8['mean_ms']:.2f} | {cmp['latency_mean_change_pct']:+.2f}% ({cmp['speedup_int8_vs_onnx_fp32']:.2f}x) |
-| **Median Latency (ms)** | {b_pt['median_ms']:.2f} | {b_fp32['median_ms']:.2f} | {b_int8['median_ms']:.2f} | {_pct_change(b_int8['median_ms'], b_fp32['median_ms']):+.2f}% |
-| **P95 Latency (ms)** | {b_pt['p95_ms']:.2f} | {b_fp32['p95_ms']:.2f} | {b_int8['p95_ms']:.2f} | {_pct_change(b_int8['p95_ms'], b_fp32['p95_ms']):+.2f}% |
-| **Throughput (FPS)** | {b_pt['fps']:.2f} | {b_fp32['fps']:.2f} | {b_int8['fps']:.2f} | {_pct_change(b_int8['fps'], b_fp32['fps']):+.2f}% |
-| **Postprocess NMS Mean (ms)** | {b_pt['postprocess_mean_ms']:.3f} | {b_fp32['postprocess_mean_ms']:.3f} | {b_int8['postprocess_mean_ms']:.3f} | Shared `vision_core` |
+| Metric | PyTorch FP32 | ONNX FP32 | ONNX Static INT8 |{ov_header} INT8 vs ONNX FP32 |
+| :--- | :---: | :---: | :---: |{ov_align} :---: |
+| **Model Size (MB)** | {b_pt['model_size_mb']:.2f} | {b_fp32['model_size_mb']:.2f} | {b_int8['model_size_mb']:.2f} |{ov_size} {cmp['size_reduction_pct']:+.2f}% ({cmp['compression_ratio']:.2f}x smaller) |
+| **Isolated Peak RSS (MB)** | {b_pt.get('isolated_peak_rss_mb', 0.0):.2f} | {b_fp32.get('isolated_peak_rss_mb', 0.0):.2f} | {b_int8.get('isolated_peak_rss_mb', 0.0):.2f} |{ov_rss} Process-isolated |
+| **Mean Latency (ms)** | {b_pt['mean_ms']:.2f} | {b_fp32['mean_ms']:.2f} | {b_int8['mean_ms']:.2f} |{ov_mean} {cmp['latency_mean_change_pct']:+.2f}% ({cmp['speedup_int8_vs_onnx_fp32']:.2f}x) |
+| **Median Latency (ms)** | {b_pt['median_ms']:.2f} | {b_fp32['median_ms']:.2f} | {b_int8['median_ms']:.2f} |{ov_med} {_pct_change(b_int8['median_ms'], b_fp32['median_ms']):+.2f}% |
+| **P95 Latency (ms)** | {b_pt['p95_ms']:.2f} | {b_fp32['p95_ms']:.2f} | {b_int8['p95_ms']:.2f} |{ov_p95} {_pct_change(b_int8['p95_ms'], b_fp32['p95_ms']):+.2f}% |
+| **Throughput (FPS)** | {b_pt['fps']:.2f} | {b_fp32['fps']:.2f} | {b_int8['fps']:.2f} |{ov_fps} {_pct_change(b_int8['fps'], b_fp32['fps']):+.2f}% |
+| **Postprocess NMS Mean (ms)** | {b_pt['postprocess_mean_ms']:.3f} | {b_fp32['postprocess_mean_ms']:.3f} | {b_int8['postprocess_mean_ms']:.3f} |{ov_post} Shared `vision_core` |
 
 ### 8.1 Dynamic Batching Throughput (`batch = 1 vs 4 vs 8`, Tuned ORT CPU)
 
@@ -2367,7 +2423,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--val2017-dir",
         type=Path,
-        default=Path("datasets/coco/images/val2017"),
+        default=Path("datasets/coco/val2017"),
         help="Path to COCO val2017 images directory.",
     )
     parser.add_argument(
