@@ -12,6 +12,7 @@ import math
 import multiprocessing
 import os
 import platform
+import queue as queue_mod
 import random
 import sys
 import tempfile
@@ -179,23 +180,27 @@ def measure_isolated_backend_peak_rss_mb(
 ) -> float:
     """Spawn a fresh isolated process to measure true post-inference Peak RSS for one backend."""
     ctx = multiprocessing.get_context("spawn")
-    queue = ctx.Queue()
+    out_queue = ctx.Queue()
     proc = ctx.Process(
         target=_rss_probe_worker,
-        args=(backend_kind, str(model_path), imgsz, intra_threads, str(sample_image_path), queue),
+        args=(backend_kind, str(model_path), imgsz, intra_threads, str(sample_image_path), out_queue),
         daemon=True,
     )
     proc.start()
     try:
-        proc.join(timeout=60.0)
-        if not queue.empty():
-            status_tag, val = queue.get_nowait()
+        try:
+            status_tag, val = out_queue.get(timeout=120.0)
             if status_tag == "ok":
                 return float(val)
+        except queue_mod.Empty:
+            return 0.0
     finally:
+        proc.join(timeout=5.0)
         if proc.is_alive():
             proc.kill()
             proc.join(timeout=2.0)
+        out_queue.close()
+        out_queue.join_thread()
     return 0.0
 
 
@@ -297,6 +302,7 @@ def verify_quant_manifest(
     quant_format: str = "qdq",
     fp32_path: Path | None = None,
     weights_path: Path | None = None,
+    imgsz: int | None = None,
     calib_method: str | None = None,
     calib_images: Sequence[Path] | None = None,
 ) -> dict[str, Any] | None:
@@ -315,8 +321,11 @@ def verify_quant_manifest(
     if weights_path is not None:
         if not weights_path.is_file():
             return None
-        if manifest.get("weights_sha256") != compute_file_sha256(weights_path):
+        recorded_weights_sha = manifest.get("weights_sha256")
+        if not recorded_weights_sha or recorded_weights_sha != compute_file_sha256(weights_path):
             return None
+    if imgsz is not None and manifest.get("imgsz") != int(imgsz):
+        return None
     if manifest.get("num_calib") != num_calib:
         return None
     if bool(manifest.get("per_channel")) is not bool(per_channel):
@@ -1663,11 +1672,15 @@ def run_benchmark(
         raise ValueError(f"Expected >= {num_calib} calibration images in {images_dir}, found {len(calib_paths)}")
 
     weights_file = Path(weights)
-    resolved_weights_path = weights_file if weights_file.is_file() else None
+    if not weights_file.is_file():
+        raise FileNotFoundError(
+            f"Source PyTorch weights file required for fail-closed provenance verification: {weights_file}"
+        )
     manifest = verify_quant_manifest(
         int8_path,
         fp32_path=fp32_path,
-        weights_path=resolved_weights_path,
+        weights_path=weights_file,
+        imgsz=imgsz,
         num_calib=num_calib,
         per_channel=per_channel,
         quant_format="qdq",
@@ -1694,13 +1707,16 @@ def run_benchmark(
         manifest = verify_quant_manifest(
             int8_path,
             fp32_path=fp32_path,
-            weights_path=weights_file if weights_file.is_file() else None,
+            weights_path=weights_file,
+            imgsz=imgsz,
             num_calib=num_calib,
             per_channel=per_channel,
             quant_format="qdq",
             calib_method="minmax",
             calib_images=calib_paths,
         )
+        if manifest is None:
+            raise RuntimeError(f"INT8 quantization manifest failed fail-closed verification for {int8_path}")
 
     fp32_graph_info = verify_onnx_fp32_graph(fp32_path)
     int8_graph_info = verify_onnx_int8_graph(int8_path, per_channel=per_channel)
@@ -1811,6 +1827,11 @@ def run_benchmark(
         "max_abs_diff": float(max(float(d.max()) for d in fp32_diffs)) if fp32_diffs else 0.0,
         "mean_abs_diff": float(np.mean([float(d.mean()) for d in fp32_diffs])) if fp32_diffs else 0.0,
     }
+    if fp32_tensor_parity["max_abs_diff"] > 0.05:
+        raise RuntimeError(
+            "PyTorch FP32 vs ONNX FP32 raw tensor max_abs_diff "
+            f"{fp32_tensor_parity['max_abs_diff']:.4e} exceeded tolerance 0.05."
+        )
 
     trial_orders: list[list[str]] = []
     per_trial_latencies: dict[str, list[list[float]]] = {name: [] for name in backends}
@@ -2032,6 +2053,7 @@ def run_benchmark(
         "environment": env_meta,
         "provenance": {
             "git_commit": git_commit,
+            "weights_sha256": str(manifest.get("weights_sha256", "")),
             "fp32_sha256": fp32_sha256,
             "int8_sha256": int8_sha256,
             "manifest_path": derive_manifest_path(int8_path).as_posix(),
@@ -2224,6 +2246,7 @@ def render_results_markdown(data: dict[str, Any]) -> str:
     )
     prov = data.get("provenance", {})
     git_commit = prov.get("git_commit", "unknown")
+    weights_sha = prov.get("weights_sha256", "")
     fp32_sha = prov.get("fp32_sha256", "unknown")
     int8_sha = prov.get("int8_sha256", "unknown")
     calib_method = prov.get("calib_method", "minmax")
@@ -2289,7 +2312,7 @@ Generated (UTC): `{env['timestamp_utc']}` | Git Commit: `{git_commit}`
 
 ## 3. Model Information, Provenance & Graph Verification
 
-* **Base Weights:** `{cfg['weights']}` (`imgsz={cfg['imgsz']}x{cfg['imgsz']}`) | **Git Commit:** `{git_commit}`
+* **Base Weights:** `{cfg['weights']}` (`imgsz={cfg['imgsz']}x{cfg['imgsz']}`, `weights_sha256={weights_sha or 'n/a'}`) | **Git Commit:** `{git_commit}`
 * **PyTorch FP32 Verification:** Fused FP32 parameter memory = **`{b_pt['model_size_mb']:.2f} MB`** (`sum(numel * element_size)`, verified `{gv['pytorch_fp32_dtype']}` across all parameters); checkpoint file on disk = `{pt_disk_mb:.2f} MB` (stored in FP16 on disk by Ultralytics).
 * **ONNX FP32 Verification (`{cfg['fp32_path']}`):** Opset `{gv['onnx_fp32']['opset']}`, `{gv['onnx_fp32']['total_nodes']}` nodes, `{gv['onnx_fp32']['fp32_initializers']}` `FLOAT` initializers, **`{gv['onnx_fp32']['quantized_ops']}` quantized ops**, SHA-256 `{fp32_sha}`.
 * **ONNX Static INT8 Verification (`{cfg['int8_path']}`):** Opset `{gv['onnx_int8_static']['opset']}`, `{gv['onnx_int8_static']['total_nodes']}` QDQ graph nodes (`{gv['onnx_int8_static']['quantize_linear_nodes']}` `QuantizeLinear` + `{gv['onnx_int8_static']['dequantize_linear_nodes']}` `DequantizeLinear`), **`{gv['onnx_int8_static']['int8_uint8_initializers']}` INT8/UINT8 initializers** (`{gv['onnx_int8_static'].get('per_channel_conv_scales', 0)}` per-channel Conv weight scales), `calib_method={calib_method}`, `num_calib={cfg['num_calib']}`, `calib_sha256={calib_sha or 'n/a'}`, `model_sha256={int8_sha}`, manifest verified against `.manifest.json`.
@@ -2379,7 +2402,9 @@ Generated (UTC): `{env['timestamp_utc']}` | Git Commit: `{git_commit}`
 
 ### 8.3 Top 5 Slowest ONNX Operators (`ONNX Static INT8`, 5 Warm Profiled Frames — Cold Warmup Excluded)
 
-| Operator (`op_name`) | Total Time (ms) | Mean / Frame (ms) | Share of Node Time | Invocations |
+*(Percentages reflect each operator's share of accumulated profiled node execution duration, not wall-clock frame time.)*
+
+| Operator (`op_name`) | Total Time (ms) | Mean / Frame (ms) | Share of Accumulated Node Duration | Invocations |
 | :--- | :---: | :---: | :---: | :---: |
 {prof_table}
 

@@ -14,6 +14,7 @@
   },
   "provenance": {
     "git_commit": "cb58315566e2b0d580e544344f914cf121fa96dc",
+    "weights_sha256": "f59b3d833e2ff32e194b5bb8e08d211dc7c5bdf144b90d2c8412c47ccfc83b36",
     "fp32_sha256": "c7b6ac635af246e630ae931aa64458fab1eed000c94fe68bdc949e418092b3a5",
     "int8_sha256": "95afd3b0760a842912e03a5dc39c132592e69c6937893712ee1b344e1a733325",
     "manifest_path": "models/yolov8n_int8_static.manifest.json",

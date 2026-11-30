@@ -46,6 +46,31 @@ class LetterboxMeta:
     scale: float
     pad: tuple[int, int]
 
+    def __post_init__(self) -> None:
+        for field_name, dims in (("orig_shape", self.orig_shape), ("input_shape", self.input_shape)):
+            if (
+                not isinstance(dims, tuple)
+                or len(dims) != 2
+                or any(not isinstance(d, int) or isinstance(d, bool) or d <= 0 for d in dims)
+            ):
+                raise ValueError(f"{field_name} must be a 2-tuple of positive ints, got {dims!r}")
+        if (
+            isinstance(self.scale, bool)
+            or not isinstance(self.scale, (int, float))
+            or not math.isfinite(self.scale)
+            or self.scale <= 0.0
+        ):
+            raise ValueError(f"scale must be finite and > 0, got {self.scale!r}")
+        if (
+            not isinstance(self.pad, tuple)
+            or len(self.pad) != 2
+            or any(
+                isinstance(p, bool) or not isinstance(p, (int, float)) or not math.isfinite(p)
+                for p in self.pad
+            )
+        ):
+            raise ValueError(f"pad must be a 2-tuple of finite numbers, got {self.pad!r}")
+
 
 @dataclass(frozen=True, slots=True)
 class Detection:
@@ -140,6 +165,8 @@ def preprocess_batch(
     imgsz: int | tuple[int, int] = 640,
 ) -> tuple[np.ndarray, list[LetterboxMeta]]:
     """Preprocess a non-empty sequence of BGR images into a contiguous (B, 3, H, W) tensor."""
+    if isinstance(images_bgr, np.ndarray):
+        raise ValueError("images_bgr must be a sequence of 3D HWC uint8 images, not a numpy.ndarray")
     if not images_bgr:
         raise ValueError("images_bgr must contain at least one image")
     tensors: list[np.ndarray] = []
@@ -182,8 +209,8 @@ def postprocess_per_class_nms(
         raise ValueError(f"conf_thres must be in [0.0, 1.0], got {conf_thres}")
     if not (0.0 <= iou_thres <= 1.0):
         raise ValueError(f"iou_thres must be in [0.0, 1.0], got {iou_thres}")
-    if max_det < 1:
-        raise ValueError(f"max_det must be >= 1, got {max_det}")
+    if not isinstance(max_det, int) or isinstance(max_det, bool) or max_det < 1:
+        raise ValueError(f"max_det must be a positive integer >= 1, got {max_det!r}")
 
     pred = _extract_prediction_matrix(raw_output)
     expected_rows = 4 + len(class_names)
@@ -207,9 +234,10 @@ def postprocess_per_class_nms(
         scores = class_scores[cls_ids, anchor_ids]
         cx, cy, w, h = boxes_cxcywh[:, anchor_ids]
     else:
-        cls_ids = np.argmax(class_scores, axis=0)
-        scores = class_scores[cls_ids, np.arange(num_anchors)]
-        keep_mask = scores > conf_thres
+        safe_class_scores = np.where(np.isfinite(class_scores), class_scores, -np.inf)
+        cls_ids = np.argmax(safe_class_scores, axis=0)
+        scores = safe_class_scores[cls_ids, np.arange(num_anchors)]
+        keep_mask = np.isfinite(scores) & (scores > conf_thres)
         if not np.any(keep_mask):
             return []
         cls_ids = cls_ids[keep_mask]

@@ -72,7 +72,7 @@ flowchart LR
 * **Paired Image-Level Bootstrap (`N=500` stratified `val2017` subset, `1,000` resamples, `seed=42`, cached `COCOeval.evalImgs`):**
   * `ΔmAP@50 = -1.31 pp` (95% Bootstrap Percentile CI: `[-2.02, -0.63] pp`)
   * `ΔmAP@50:95 = -1.30 pp` (95% Bootstrap Percentile CI: `[-1.91, -0.72] pp`)
-* **Top 5 Slowest ONNX INT8 Operators (5 Warm Profiled Frames, Cold Warmup Excluded):** `QLinearConv` (`11.16 ms`, `30.27%`), `DequantizeLinear` (`7.41 ms`, `20.12%`), `Softmax` (`3.33 ms`, `9.03%`), `Mul` (`2.83 ms`, `7.67%`), `QuantizeLinear` (`2.82 ms`, `7.66%`).
+* **Top 5 Slowest ONNX INT8 Operators (5 Warm Profiled Frames, Cold Warmup Excluded — Share of Accumulated Profiled Node Duration, not Wall-Clock):** `QLinearConv` (`11.16 ms`, `30.27%`), `DequantizeLinear` (`7.41 ms`, `20.12%`), `Softmax` (`3.33 ms`, `9.03%`), `Mul` (`2.83 ms`, `7.67%`), `QuantizeLinear` (`2.82 ms`, `7.66%`).
 
 ### 4-Way Quantization Ablation (`num_calib=64`, Unseen `val2017`, `pycocotools`)
 
@@ -101,7 +101,7 @@ High activation mismatch along neck/head `Slice` and `SiLU` (`Mul`) boundaries q
 
 ## Live HTTP Concurrency Load Test (`benchmarks/load_test.py`)
 
-Measured against a live local Uvicorn process (`models/yolov8n_int8_static.onnx`, `16` requests per concurrency tier, `httpx.AsyncClient`, `0` HTTP errors across all runs):
+Measured against a live local Uvicorn process (`models/yolov8n_int8_static.onnx`, `16` requests per concurrency tier, `httpx.AsyncClient`, `0` HTTP errors across all runs; Peak RSS reports the single Uvicorn child process's lifetime high-water mark (`PeakWorkingSetSize` / `VmHWM`) across sequential concurrency tiers):
 
 | Concurrency | Sync (`EDGEVISION_MICROBATCH=0`) RPS | Sync P50 / P95 (ms) | Sync Peak RSS (MB) | Microbatch (`EDGEVISION_MICROBATCH=1`) RPS | Microbatch P50 / P95 (ms) | Microbatch Peak RSS (MB) |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -155,7 +155,7 @@ curl -X POST "http://127.0.0.1:8000/detect/batch" \
 
 ### Non-Root Docker Container
 
-`Dockerfile` runs as non-root `edgevision`, mounts `/app/src` read-only, disables docs/demo by default (`EDGEVISION_DISABLE_DOCS=1`), and checks `/readyz`:
+`Dockerfile` runs as non-root `edgevision`, copies `/app/src` and sets `chmod -R a-w /app/src` (read-only), disables docs/demo by default (`EDGEVISION_DISABLE_DOCS=1`), and checks `/readyz`:
 
 ```bash
 docker build -t edgevision-bench:latest .

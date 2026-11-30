@@ -33,7 +33,7 @@ Generated (UTC): `2026-11-30T15:46:15.678632+00:00` | Git Commit: `cb58315566e2b
 
 ## 3. Model Information, Provenance & Graph Verification
 
-* **Base Weights:** `yolov8n.pt` (`imgsz=640x640`) | **Git Commit:** `cb58315566e2b0d580e544344f914cf121fa96dc`
+* **Base Weights:** `yolov8n.pt` (`imgsz=640x640`, `weights_sha256=f59b3d833e2ff32e194b5bb8e08d211dc7c5bdf144b90d2c8412c47ccfc83b36`) | **Git Commit:** `cb58315566e2b0d580e544344f914cf121fa96dc`
 * **PyTorch FP32 Verification:** Fused FP32 parameter memory = **`12.02 MB`** (`sum(numel * element_size)`, verified `torch.float32` across all parameters); checkpoint file on disk = `6.25 MB` (stored in FP16 on disk by Ultralytics).
 * **ONNX FP32 Verification (`models/yolov8n_fp32.onnx`):** Opset `17`, `407` nodes, `127` `FLOAT` initializers, **`0` quantized ops**, SHA-256 `c7b6ac635af246e630ae931aa64458fab1eed000c94fe68bdc949e418092b3a5`.
 * **ONNX Static INT8 Verification (`models/yolov8n_int8_static.onnx`):** Opset `17`, `839` QDQ graph nodes (`153` `QuantizeLinear` + `279` `DequantizeLinear`), **`279` INT8/UINT8 initializers** (`63` per-channel Conv weight scales), `calib_method=minmax`, `num_calib=64`, `calib_sha256=acf463d65966d16da6492dd1d37775e059ea80ab87ce9abaafc6f47d9bf32ef1`, `model_sha256=95afd3b0760a842912e03a5dc39c132592e69c6937893712ee1b344e1a733325`, manifest verified against `.manifest.json`.
@@ -149,7 +149,9 @@ Generated (UTC): `2026-11-30T15:46:15.678632+00:00` | Git Commit: `cb58315566e2b
 
 ### 8.3 Top 5 Slowest ONNX Operators (`ONNX Static INT8`, 5 Warm Profiled Frames — Cold Warmup Excluded)
 
-| Operator (`op_name`) | Total Time (ms) | Mean / Frame (ms) | Share of Node Time | Invocations |
+*(Percentages reflect each operator's share of accumulated profiled node execution duration, not wall-clock frame time.)*
+
+| Operator (`op_name`) | Total Time (ms) | Mean / Frame (ms) | Share of Accumulated Node Duration | Invocations |
 | :--- | :---: | :---: | :---: | :---: |
 | `QLinearConv` | 55.78 | 11.16 | 30.27% | 315 |
 | `DequantizeLinear` | 37.07 | 7.41 | 20.12% | 620 |

@@ -425,8 +425,10 @@ def test_export_cli_main_and_reader_rewind(
         return _build_quantizable_conv_onnx(fp32_output_path, imgsz=imgsz)
 
     monkeypatch.setattr("src.export_onnx.export_fp32_onnx", _fake_export_fp32)
+    weights_file = tmp_path / "yolov8s.pt"
+    weights_file.write_bytes(b"pt-weights-entropy")
     rc = export_onnx.main([
-        "--weights", "yolov8s.pt",
+        "--weights", str(weights_file),
         "--calib-dir", str(calib_dir),
         "--output-dir", str(out_dir),
         "--imgsz", "32",
@@ -1464,8 +1466,10 @@ def test_quant_manifest_and_incomplete_calib_dir_recovery(
         return _build_quantizable_conv_onnx(fp32_output_path, imgsz=imgsz)
 
     monkeypatch.setattr("src.export_onnx.export_fp32_onnx", _fake_export_fp32)
+    weights_file = tmp_path / "yolov8s.pt"
+    weights_file.write_bytes(b"pt-weights-manifest")
     rc = export_onnx.main([
-        "--weights", "yolov8s.pt",
+        "--weights", str(weights_file),
         "--calib-dir", str(calib_dir),
         "--output-dir", str(out_dir),
         "--imgsz", "32",
@@ -1479,10 +1483,12 @@ def test_quant_manifest_and_incomplete_calib_dir_recovery(
     manifest = read_quant_manifest(int8_path)
     assert manifest is not None
     assert manifest["num_calib"] == 32
+    assert manifest["imgsz"] == 32
     assert manifest["per_channel"] is True
     assert manifest["quant_format"] == "qdq"
     assert len(manifest["calib_files"]) == 32
-    assert verify_quant_manifest(int8_path, num_calib=32, per_channel=True, quant_format="qdq") is not None
+    assert verify_quant_manifest(int8_path, weights_path=weights_file, imgsz=32, num_calib=32, per_channel=True, quant_format="qdq") is not None
+    assert verify_quant_manifest(int8_path, weights_path=weights_file, imgsz=64, num_calib=32, per_channel=True, quant_format="qdq") is None
     assert verify_quant_manifest(int8_path, num_calib=64, per_channel=True, quant_format="qdq") is None
 
     # 2. ensure_coco128_calib_dir recovers incomplete default directory (< 32 images)
@@ -1603,8 +1609,10 @@ def test_manifest_fp32_sha256_mismatch_samples_fed_and_per_channel_verify(
         return _build_quantizable_conv_onnx(fp32_output_path, imgsz=imgsz)
 
     monkeypatch.setattr("src.export_onnx.export_fp32_onnx", _fake_export_fp32)
+    weights_file = tmp_path / "yolov8s.pt"
+    weights_file.write_bytes(b"pt-weights-corrupt-skip")
     rc = export_onnx.main([
-        "--weights", "yolov8s.pt",
+        "--weights", str(weights_file),
         "--calib-dir", str(calib_dir),
         "--output-dir", str(out_dir),
         "--imgsz", "32",
@@ -1963,8 +1971,10 @@ def test_sqnr_sensitivity_and_manifest_calib_sha256_verification(
         return _build_quantizable_conv_onnx(fp32_output_path, imgsz=imgsz)
 
     monkeypatch.setattr("src.export_onnx.export_fp32_onnx", _fake_export_fp32)
+    weights_file = tmp_path / "yolov8s.pt"
+    weights_file.write_bytes(b"pt-weights-sqnr")
     rc = export_onnx.main([
-        "--weights", "yolov8s.pt",
+        "--weights", str(weights_file),
         "--calib-dir", str(calib_dir),
         "--output-dir", str(out_dir),
         "--imgsz", "32",
@@ -2320,5 +2330,308 @@ def test_demo_preview_gen_guard_and_no_bootstrap_pvalue_claims() -> None:
     res_json = json.loads((repo_root / "benchmarks/results.json").read_text(encoding="utf-8"))
     assert "p_value" not in res_json["paired_bootstrap"]["map50"]
     assert "p_value" not in res_json["paired_bootstrap"]["map50_95"]
+
+
+def test_slow_body_read_timeout_408_and_slot_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mid-stream upload stall past body_read_timeout aborts with HTTP 408 and frees admission slot."""
+    from src.app import _PreBodySecurityGuardMiddleware
+
+    monkeypatch.setenv("EDGEVISION_ALLOW_UNAUTHENTICATED", "1")
+    metrics = PrometheusMetrics()
+
+    async def _exercise() -> None:
+        async def _echo_app(scope: dict[str, object], receive: object, send: object) -> None:
+            _ = scope
+            while True:
+                msg = await receive()  # type: ignore[operator]
+                if msg["type"] == "http.request" and not msg.get("more_body", False):
+                    break
+            await send({"type": "http.response.start", "status": 200, "headers": []})  # type: ignore[operator]
+            await send({"type": "http.response.body", "body": b'{"ok":true}'})  # type: ignore[operator]
+
+        guard = _PreBodySecurityGuardMiddleware(
+            _echo_app,
+            metrics=metrics,
+            max_in_flight=1,
+            admission_timeout=0.5,
+            body_read_timeout=0.05,
+        )
+
+        # First request sends chunk 1 and stalls before final chunk -> HTTP 408
+        chunk_idx = 0
+        status_code = 0
+        body_chunks: list[bytes] = []
+
+        async def _slow_receive() -> dict[str, object]:
+            nonlocal chunk_idx
+            chunk_idx += 1
+            if chunk_idx == 1:
+                return {"type": "http.request", "body": b"partial", "more_body": True}
+            await asyncio.sleep(0.25)
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def _capture_send(msg: dict[str, object]) -> None:
+            nonlocal status_code
+            if msg["type"] == "http.response.start":
+                status_code = int(msg["status"])  # type: ignore[call-overload]
+            elif msg["type"] == "http.response.body":
+                body_chunks.append(bytes(msg.get("body", b"")))  # type: ignore[arg-type]
+
+        await guard(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/detect",
+                "headers": [(b"content-type", b"image/jpeg")],
+                "client": ("127.0.0.1", 10001),
+            },
+            _slow_receive,
+            _capture_send,
+        )
+        assert status_code == 408
+        assert b"timed out" in b"".join(body_chunks)
+        assert 'reason="request_timeout"' in metrics.render_prometheus()
+
+        # Admission slot (max_in_flight=1) must be free immediately for next request
+        status_ok = 0
+
+        async def _fast_receive() -> dict[str, object]:
+            return {"type": "http.request", "body": b"done", "more_body": False}
+
+        async def _ok_send(msg: dict[str, object]) -> None:
+            nonlocal status_ok
+            if msg["type"] == "http.response.start":
+                status_ok = int(msg["status"])  # type: ignore[call-overload]
+
+        await guard(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/detect",
+                "headers": [],
+                "client": ("127.0.0.1", 10002),
+            },
+            _fast_receive,
+            _ok_send,
+        )
+        assert status_ok == 200
+
+    asyncio.run(_exercise())
+
+
+def test_pre_spool_multipart_part_count_guard_and_admission_cap(
+    deterministic_onnx_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multipart uploads exceeding >8 batch parts or >1 /detect part abort 400 before reading trailing chunks."""
+    from src.app import DEFAULT_MAX_IN_FLIGHT_REQUESTS, _PreBodySecurityGuardMiddleware
+
+    assert DEFAULT_MAX_IN_FLIGHT_REQUESTS == MAX_BATCH_SIZE == 8
+    monkeypatch.setenv("EDGEVISION_ALLOW_UNAUTHENTICATED", "1")
+
+    # 1. Verify pre-spool streaming abort reads at most up to the 9th part and skips trailing chunks
+    async def _exercise_streaming_guard() -> None:
+        inner_called = False
+
+        async def _never_complete_app(scope: dict[str, object], receive: object, send: object) -> None:
+            nonlocal inner_called
+            _ = scope
+            inner_called = True
+            while True:
+                msg = await receive()  # type: ignore[operator]
+                if msg["type"] == "http.request" and not msg.get("more_body", False):
+                    break
+            await send({"type": "http.response.start", "status": 200, "headers": []})  # type: ignore[operator]
+            await send({"type": "http.response.body", "body": b"{}"})  # type: ignore[operator]
+
+        guard = _PreBodySecurityGuardMiddleware(_never_complete_app)
+        boundary = "----testbound"
+
+        def _make_part(idx: int) -> bytes:
+            return (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="files"; filename="img{idx}.jpg"\r\n'
+                f"Content-Type: image/jpeg\r\n\r\npayload{idx}\r\n"
+            ).encode()
+
+        chunks = [_make_part(i) for i in range(9)] + [
+            _make_part(99),
+            f"--{boundary}--\r\n".encode(),
+        ]
+        rx_count = 0
+        status_code = 0
+        resp_body: list[bytes] = []
+
+        async def _receive() -> dict[str, object]:
+            nonlocal rx_count
+            chunk = chunks[rx_count]
+            rx_count += 1
+            return {
+                "type": "http.request",
+                "body": chunk,
+                "more_body": rx_count < len(chunks),
+            }
+
+        async def _send(msg: dict[str, object]) -> None:
+            nonlocal status_code
+            if msg["type"] == "http.response.start":
+                status_code = int(msg["status"])  # type: ignore[call-overload]
+            elif msg["type"] == "http.response.body":
+                resp_body.append(bytes(msg.get("body", b"")))  # type: ignore[arg-type]
+
+        await guard(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/detect/batch",
+                "headers": [
+                    (b"content-type", f'multipart/form-data; boundary="{boundary}"'.encode("ascii"))
+                ],
+                "client": ("127.0.0.1", 10003),
+            },
+            _receive,
+            _send,
+        )
+        assert inner_called is True
+        assert status_code == 400
+        assert rx_count == 9  # Trailing chunk 99 and closing boundary never read!
+        assert b"exceeds maximum allowed 8 part(s)" in b"".join(resp_body)
+
+    asyncio.run(_exercise_streaming_guard())
+
+    # 2. End-to-end FastAPI TestClient verification on both /detect/batch (>8 parts) and /detect (>1 part)
+    app = create_app(model_path=deterministic_onnx_path)
+    assert app.state.max_in_flight_requests == 8
+    client = TestClient(app)
+
+    r_batch_9 = client.post(
+        "/detect/batch",
+        files=[("files", (f"f{i}.jpg", b"x", "image/jpeg")) for i in range(9)],
+    )
+    assert r_batch_9.status_code == 400
+    assert "maximum allowed 8 part(s)" in r_batch_9.json()["detail"]
+
+    r_single_2 = client.post(
+        "/detect",
+        files=[("file", ("a.jpg", b"x", "image/jpeg")), ("file", ("b.jpg", b"y", "image/jpeg"))],
+    )
+    assert r_single_2.status_code == 400
+    assert "maximum allowed 1 part(s)" in r_single_2.json()["detail"]
+
+
+def test_vision_core_contract_nan_single_label_max_det_and_letterbox_meta() -> None:
+    """Enforce single-label NaN score immunity, strict max_det int, LetterboxMeta invariants, and preprocess_batch type."""
+    from src.vision_core import LetterboxMeta, postprocess_per_class_nms, preprocess_batch
+
+    # 1. LetterboxMeta rejects scale <= 0, non-finite scale, bool/non-positive dims
+    with pytest.raises(ValueError, match="scale must be finite and > 0"):
+        LetterboxMeta(orig_shape=(64, 64), input_shape=(64, 64), scale=0.0, pad=(0, 0))
+    with pytest.raises(ValueError, match="scale must be finite and > 0"):
+        LetterboxMeta(orig_shape=(64, 64), input_shape=(64, 64), scale=-0.5, pad=(0, 0))
+    with pytest.raises(ValueError, match="scale must be finite and > 0"):
+        LetterboxMeta(orig_shape=(64, 64), input_shape=(64, 64), scale=float("nan"), pad=(0, 0))
+    with pytest.raises(ValueError, match="orig_shape must be a 2-tuple of positive ints"):
+        LetterboxMeta(orig_shape=(True, 64), input_shape=(64, 64), scale=1.0, pad=(0, 0))  # type: ignore[arg-type]
+
+    # 2. preprocess_batch rejects raw 4D numpy arrays cleanly
+    with pytest.raises(ValueError, match=r"not a numpy\.ndarray"):
+        preprocess_batch(np.zeros((2, 64, 64, 3), dtype=np.uint8), imgsz=64)  # type: ignore[arg-type]
+
+    # 3. max_det rejects float and bool
+    pred = np.zeros((1, 84, 2), dtype=np.float32)
+    pred[0, :4, 0] = [32.0, 32.0, 20.0, 20.0]
+    pred[0, 4 + 0, 0] = 0.92
+    pred[0, 4 + 1, 0] = np.nan  # NaN in another class must NOT win argmax!
+    pred[0, :4, 1] = [16.0, 16.0, 12.0, 12.0]
+    pred[0, 4:, 1] = np.nan  # All-NaN anchor must yield 0 detections
+
+    with pytest.raises(ValueError, match="max_det must be a positive integer"):
+        postprocess_per_class_nms(pred, max_det=1.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_det must be a positive integer"):
+        postprocess_per_class_nms(pred, max_det=True)
+
+    dets = postprocess_per_class_nms(pred, conf_thres=0.25, multi_label=False)
+    assert len(dets) == 1
+    assert dets[0].class_id == 0
+    assert abs(dets[0].confidence - 0.92) < 1e-5
+
+
+def test_git_worktree_commit_resolution_and_fail_closed_manifest_imgsz(tmp_path: Path) -> None:
+    """Resolve commit SHA via .git worktree gitdir/commondir and fail closed on missing .pt or imgsz mismatch."""
+    from src.export_onnx import QuantFormat, get_git_commit, write_quant_manifest
+
+    # 1. Synthetic linked worktree: <worktree>/.git is a file pointing to gitdir + commondir
+    main_git = tmp_path / "main_repo" / ".git"
+    (main_git / "refs" / "heads").mkdir(parents=True)
+    expected_sha = "a" * 40
+    (main_git / "refs" / "heads" / "feature").write_text(f"{expected_sha}\n", encoding="utf-8")
+
+    wt_gitdir = main_git / "worktrees" / "wt1"
+    wt_gitdir.mkdir(parents=True)
+    (wt_gitdir / "HEAD").write_text("ref: refs/heads/feature\n", encoding="utf-8")
+    (wt_gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+
+    wt_root = tmp_path / "wt1_checkout"
+    wt_root.mkdir()
+    (wt_root / ".git").write_text(f"gitdir: {wt_gitdir}\n", encoding="utf-8")
+    assert get_git_commit(repo_root=wt_root) == expected_sha
+
+    # 2. write_quant_manifest fails closed when .pt weights file does not exist
+    fp32_file = tmp_path / "m_fp32.onnx"
+    fp32_file.write_bytes(b"fp32")
+    int8_file = tmp_path / "m_int8.onnx"
+    int8_file.write_bytes(b"int8")
+    calib_img = tmp_path / "0001.jpg"
+    calib_img.write_bytes(b"jpg")
+
+    with pytest.raises(FileNotFoundError, match="source weights file not found"):
+        write_quant_manifest(
+            int8_file,
+            fp32_model_path=fp32_file,
+            weights=tmp_path / "missing.pt",
+            calib_images=[calib_img],
+            per_channel=True,
+            quant_format=QuantFormat.QDQ,
+            imgsz=320,
+        )
+
+    weights_file = tmp_path / "valid.pt"
+    weights_file.write_bytes(b"pt-bytes")
+    manifest_path = write_quant_manifest(
+        int8_file,
+        fp32_model_path=fp32_file,
+        weights=weights_file,
+        calib_images=[calib_img],
+        per_channel=True,
+        quant_format=QuantFormat.QDQ,
+        imgsz=320,
+    )
+    saved = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert saved["imgsz"] == 320
+    assert (
+        verify_quant_manifest(
+            int8_file,
+            fp32_path=fp32_file,
+            weights_path=weights_file,
+            imgsz=320,
+            num_calib=1,
+            per_channel=True,
+            quant_format="qdq",
+        )
+        is not None
+    )
+    assert (
+        verify_quant_manifest(
+            int8_file,
+            fp32_path=fp32_file,
+            weights_path=weights_file,
+            imgsz=640,
+            num_calib=1,
+            per_channel=True,
+            quant_format="qdq",
+        )
+        is None
+    )
+
 
 

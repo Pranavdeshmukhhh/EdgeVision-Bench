@@ -84,3 +84,113 @@ jobs:
                   raise SystemExit(f"Expected /readyz 503, got {exc.code}")
               print("/readyz ->", exc.code)
           '
+
+      - name: Set up Python 3.12 for CI smoke ONNX generation
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+
+      - name: Live container /readyz, /detect, and >8 multipart rejection smoke check
+        run: |
+          python -m pip install --quiet onnx numpy
+          rm -rf /tmp/ci_models && mkdir -p /tmp/ci_models
+          python -c '
+          import numpy as np, onnx
+          from onnx import TensorProto, helper
+
+          pred = np.zeros((1, 84, 6), dtype=np.float32)
+          pred[0, :4, 0] = [32.0, 32.0, 24.0, 24.0]
+          pred[0, 4 + 0, 0] = 0.92
+          pred[0, :4, 1] = [32.0, 32.0, 24.0, 24.0]
+          pred[0, 4 + 0, 1] = 0.55
+          pred[0, :4, 2] = [32.0, 32.0, 24.0, 24.0]
+          pred[0, 4 + 1, 2] = 0.87
+
+          zero_scale = helper.make_tensor("zero_scale", TensorProto.FLOAT, [1], [0.0])
+          base_pred = helper.make_tensor("base_pred", TensorProto.FLOAT, [1, 84, 6], pred.flatten().tolist())
+          nodes = [
+              helper.make_node("ReduceMean", inputs=["images"], outputs=["m"], axes=[1, 2, 3], keepdims=1),
+              helper.make_node("Mul", inputs=["m", "zero_scale"], outputs=["z"]),
+              helper.make_node("Add", inputs=["z", "base_pred"], outputs=["output0"]),
+          ]
+          graph = helper.make_graph(
+              nodes=nodes,
+              name="ci_smoke_yolov8",
+              inputs=[helper.make_tensor_value_info("images", TensorProto.FLOAT, [1, 3, 64, 64])],
+              outputs=[helper.make_tensor_value_info("output0", TensorProto.FLOAT, [1, 84, 6])],
+              initializer=[zero_scale, base_pred],
+          )
+          model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
+          onnx.checker.check_model(model)
+          onnx.save(model, "/tmp/ci_models/test.onnx")
+          '
+          docker run --rm -v /tmp/ci_models:/tmp/out --entrypoint python edgevision-bench:ci \
+            -c "import cv2, numpy as np; assert cv2.imwrite('/tmp/out/test.jpg', np.full((64, 64, 3), 128, dtype=np.uint8))"
+          chmod -R a+rX /tmp/ci_models
+          CID=$(docker run -d -p 127.0.0.1:8001:8000 \
+            -v /tmp/ci_models:/app/models:ro \
+            -e EDGEVISION_MODEL_PATH=/app/models/test.onnx \
+            -e EDGEVISION_ALLOW_UNAUTHENTICATED=1 \
+            edgevision-bench:ci)
+          trap 'docker logs "$CID" || true; docker rm -f "$CID" >/dev/null 2>&1 || true; rm -rf /tmp/ci_models' EXIT
+          python -c '
+          import json, pathlib, time, urllib.error, urllib.request
+
+          def build_multipart(parts):
+              boundary = "----EdgeVisionCIMultipart7f9a"
+              chunks = []
+              for field_name, filename, content_type, data in parts:
+                  chunks.append(
+                      (
+                          f"--{boundary}\r\n"
+                          f"Content-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\n"
+                          f"Content-Type: {content_type}\r\n\r\n"
+                      ).encode("utf-8")
+                  )
+                  chunks.append(data)
+                  chunks.append(b"\r\n")
+              chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+              return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+          for _ in range(30):
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:8001/readyz", timeout=2) as r:
+                      if r.status == 200:
+                          print("/readyz with model ->", r.status)
+                          break
+              except Exception:
+                  time.sleep(0.5)
+          else:
+              raise SystemExit("Container failed /readyz 200 check within 15s")
+
+          jpg_bytes = pathlib.Path("/tmp/ci_models/test.jpg").read_bytes()
+          body, ctype = build_multipart([("file", "test.jpg", "image/jpeg", jpg_bytes)])
+          req = urllib.request.Request(
+              "http://127.0.0.1:8001/detect?conf_thres=0.25&iou_thres=0.45",
+              data=body,
+              headers={"Content-Type": ctype},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=10) as resp:
+              assert resp.status == 200, f"Expected 200, got {resp.status}"
+              payload = json.loads(resp.read().decode("utf-8"))
+          classes = {d["class_name"] for d in payload["detections"]}
+          assert payload["count"] == 2 and classes == {"person", "bicycle"}, payload
+          print("/detect ->", payload["count"], sorted(classes))
+
+          for endpoint, field in (("/detect/batch", "files"), ("/detect", "file")):
+              parts = [(field, f"f{i}.jpg", "image/jpeg", jpg_bytes) for i in range(9)]
+              many_body, many_ctype = build_multipart(parts)
+              bad_req = urllib.request.Request(
+                  f"http://127.0.0.1:8001{endpoint}",
+                  data=many_body,
+                  headers={"Content-Type": many_ctype},
+                  method="POST",
+              )
+              try:
+                  urllib.request.urlopen(bad_req, timeout=5)
+                  raise SystemExit(f"Expected 400 on {endpoint} with 9 parts")
+              except urllib.error.HTTPError as exc:
+                  assert exc.code == 400, f"Expected 400 on {endpoint}, got {exc.code}"
+                  print(f"{endpoint} (9 parts) -> {exc.code}")
+          '

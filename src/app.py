@@ -58,8 +58,9 @@ RATE_LIMIT_WINDOW_SECONDS: float = 60.0
 DEFAULT_RATE_LIMIT_MAX_KEYS: int = 10_000
 DEFAULT_INTRA_THREADS: int = 4
 DEFAULT_MAX_CONCURRENT_INFERENCES: int = 2
-DEFAULT_MAX_IN_FLIGHT_REQUESTS: int = 4
+DEFAULT_MAX_IN_FLIGHT_REQUESTS: int = 8
 DEFAULT_ADMISSION_TIMEOUT_SECONDS: float = 30.0
+DEFAULT_BODY_READ_TIMEOUT_SECONDS: float = 15.0
 MIN_CONF_THRES: float = 0.05
 DEFAULT_MICROBATCH_MAX_QUEUE_SIZE: int = 64
 DEFAULT_MICROBATCH_MAX_BATCH_SIZE: int = 8
@@ -85,6 +86,7 @@ INTRA_THREADS_ENV_VAR: str = "EDGEVISION_INTRA_THREADS"
 DISABLE_DOCS_ENV_VAR: str = "EDGEVISION_DISABLE_DOCS"
 MAX_CONCURRENT_INFERENCES_ENV_VAR: str = "EDGEVISION_MAX_CONCURRENT_INFERENCES"
 MAX_IN_FLIGHT_REQUESTS_ENV_VAR: str = "EDGEVISION_MAX_IN_FLIGHT_REQUESTS"
+BODY_READ_TIMEOUT_SECONDS_ENV_VAR: str = "EDGEVISION_BODY_READ_TIMEOUT_SECONDS"
 RATE_LIMIT_REQUESTS_ENV_VAR: str = "EDGEVISION_RATE_LIMIT_REQUESTS"
 MICROBATCH_ENV_VAR: str = "EDGEVISION_MICROBATCH"
 
@@ -525,6 +527,21 @@ def _resolve_rate_limit_requests(override: int | None = None) -> int:
         return max(1, int(raw))
     except ValueError:
         return RATE_LIMIT_REQUESTS
+
+
+def _resolve_body_read_timeout(override: float | None = None) -> float:
+    if override is not None:
+        if not math.isfinite(override) or override <= 0.0:
+            raise ValueError(f"body_read_timeout must be finite and > 0, got {override}")
+        return float(override)
+    raw = os.environ.get(
+        BODY_READ_TIMEOUT_SECONDS_ENV_VAR, str(DEFAULT_BODY_READ_TIMEOUT_SECONDS)
+    ).strip()
+    try:
+        parsed = float(raw)
+        return parsed if math.isfinite(parsed) and parsed > 0.0 else DEFAULT_BODY_READ_TIMEOUT_SECONDS
+    except ValueError:
+        return DEFAULT_BODY_READ_TIMEOUT_SECONDS
 
 
 _ORT_SHAPE_ERRORS: tuple[type[BaseException], ...] = (
@@ -1058,16 +1075,40 @@ class _StreamBodyTooLargeError(Exception):
     """Raised internally when a streamed request body exceeds the configured byte limit."""
 
 
+class _StreamBodyReadTimeoutError(Exception):
+    """Raised internally when a streamed upload stalls past the body read deadline."""
+
+
+class _StreamTooManyPartsError(Exception):
+    """Raised internally when multipart part count exceeds route maximum before spooling."""
+
+
+def _extract_multipart_boundary(content_type: str | None) -> bytes | None:
+    if not content_type or not content_type.lower().startswith("multipart/"):
+        return None
+    for param in content_type.split(";")[1:]:
+        key, sep, val = param.strip().partition("=")
+        if sep and key.strip().lower() == "boundary":
+            cleaned = val.strip().strip('"').strip("'")
+            if cleaned:
+                return cleaned.encode("latin-1", errors="ignore")
+    return None
+
+
 def _is_truthy_env(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}
 
 
 class _PreBodySecurityGuardMiddleware:
-    """Enforce pre-body rate limit, fail-closed auth, upload byte caps, and admission control at the ASGI layer."""
+    """Enforce pre-body rate limit, auth, byte/part/timeout caps, and admission control."""
 
     _PATH_LIMITS: ClassVar[dict[str, int]] = {
         "/detect": MAX_SINGLE_CONTENT_LENGTH,
         "/detect/batch": MAX_BATCH_CONTENT_LENGTH,
+    }
+    _PATH_MAX_PARTS: ClassVar[dict[str, int]] = {
+        "/detect": 1,
+        "/detect/batch": MAX_BATCH_SIZE,
     }
     _PROTECTED_PATHS: ClassVar[frozenset[str]] = frozenset({"/detect", "/detect/batch", "/metrics"})
 
@@ -1078,12 +1119,14 @@ class _PreBodySecurityGuardMiddleware:
         rate_limiter: RateLimiter | None = None,
         max_in_flight: int | None = None,
         admission_timeout: float = DEFAULT_ADMISSION_TIMEOUT_SECONDS,
+        body_read_timeout: float | None = None,
     ) -> None:
         self.app = app_inner
         self.metrics = metrics
         self.rate_limiter = rate_limiter
         self.max_in_flight = _resolve_max_in_flight_requests(max_in_flight)
         self.admission_timeout = admission_timeout
+        self.body_read_timeout = _resolve_body_read_timeout(body_read_timeout)
         self._sem_loop: asyncio.AbstractEventLoop | None = None
         self._admission_semaphore: asyncio.Semaphore | None = None
 
@@ -1201,43 +1244,18 @@ class _PreBodySecurityGuardMiddleware:
                 max_len = self._PATH_LIMITS.get(path)
                 if max_len is not None:
                     raw_cl: str | None = None
+                    raw_ct: str | None = None
                     for k, v in scope.get("headers", ()):
-                        if k.lower() == b"content-length":
+                        kl = k.lower()
+                        if kl == b"content-length":
                             raw_cl = v.decode("latin-1")
-                            break
+                        elif kl == b"content-type":
+                            raw_ct = v.decode("latin-1")
                     try:
                         _check_content_length_header(raw_cl, max_len)
                     except HTTPException as exc:
                         await self._send_rejection(send, exc.status_code, str(exc.detail))
                         return
-
-                    received = 0
-                    exceeded = False
-                    override_sent = False
-                    limit_detail = f"Streamed request body exceeds maximum allowed {max_len} bytes."
-
-                    async def guarded_receive() -> dict[str, Any]:
-                        nonlocal received, exceeded
-                        message: dict[str, Any] = await receive()
-                        if message.get("type") == "http.request":
-                            received += len(message.get("body", b""))
-                            if received > max_len:
-                                exceeded = True
-                                raise _StreamBodyTooLargeError()
-                        return message
-
-                    async def guarded_send(message: dict[str, Any]) -> None:
-                        nonlocal override_sent
-                        if exceeded:
-                            if not override_sent and message.get("type") == "http.response.start":
-                                override_sent = True
-                                await self._send_rejection(
-                                    send,
-                                    HTTP_413_STATUS,
-                                    limit_detail,
-                                )
-                            return
-                        await send(message)
 
                     sem = self._get_admission_semaphore()
                     try:
@@ -1251,16 +1269,138 @@ class _PreBodySecurityGuardMiddleware:
                         )
                         return
 
+                    received = 0
+                    body_complete = False
+                    override_sent = False
+                    abort_error: tuple[int, str, str] | None = None
+                    limit_detail = f"Streamed request body exceeds maximum allowed {max_len} bytes."
+
+                    boundary = _extract_multipart_boundary(raw_ct)
+                    is_multipart = raw_ct is not None and raw_ct.lower().startswith("multipart/")
+                    max_parts = self._PATH_MAX_PARTS[path]
+                    part_count = 0
+                    carry = b""
+                    boundary_marker = (b"--" + boundary) if boundary is not None else None
+                    disp_marker = b"content-disposition:"
+                    deadline = time.monotonic() + self.body_read_timeout
+
+                    def _count_multipart_parts(chunk: bytes, *, more_body: bool) -> None:
+                        nonlocal part_count, carry
+                        if boundary_marker is not None:
+                            window = carry + chunk
+                            mlen = len(boundary_marker)
+                            idx = 0
+                            new_carry = b""
+                            while True:
+                                pos = window.find(boundary_marker, idx)
+                                if pos == -1:
+                                    break
+                                after = pos + mlen
+                                if after + 2 > len(window) and more_body:
+                                    new_carry = window[pos:]
+                                    break
+                                if window[after : after + 2] != b"--":
+                                    part_count += 1
+                                    if part_count > max_parts:
+                                        raise _StreamTooManyPartsError()
+                                idx = after
+                            if new_carry:
+                                carry = new_carry
+                            else:
+                                tail_len = mlen - 1
+                                tail_start = max(idx, len(window) - tail_len)
+                                carry = window[tail_start:] if tail_len > 0 else b""
+                            return
+
+                        window = carry + chunk.lower()
+                        dlen = len(disp_marker)
+                        idx = 0
+                        while True:
+                            pos = window.find(disp_marker, idx)
+                            if pos == -1:
+                                break
+                            part_count += 1
+                            if part_count > max_parts:
+                                raise _StreamTooManyPartsError()
+                            idx = pos + dlen
+                        carry = window[-(dlen - 1) :] if len(window) >= dlen - 1 else window
+
+                    async def guarded_receive() -> dict[str, Any]:
+                        nonlocal received, body_complete, abort_error
+                        if not body_complete:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0.0:
+                                abort_error = (
+                                    status.HTTP_408_REQUEST_TIMEOUT,
+                                    "Request body read timed out before upload completed.",
+                                    "request_timeout",
+                                )
+                                raise _StreamBodyReadTimeoutError()
+                            try:
+                                message: dict[str, Any] = await asyncio.wait_for(
+                                    receive(), timeout=remaining
+                                )
+                            except TimeoutError as exc:
+                                abort_error = (
+                                    status.HTTP_408_REQUEST_TIMEOUT,
+                                    "Request body read timed out before upload completed.",
+                                    "request_timeout",
+                                )
+                                raise _StreamBodyReadTimeoutError() from exc
+                        else:
+                            message = await receive()
+
+                        msg_type = message.get("type")
+                        if msg_type == "http.disconnect":
+                            body_complete = True
+                            return message
+
+                        if msg_type == "http.request":
+                            chunk = message.get("body", b"")
+                            more_body = bool(message.get("more_body", False))
+                            if not more_body:
+                                body_complete = True
+                            received += len(chunk)
+                            if received > max_len:
+                                abort_error = (
+                                    HTTP_413_STATUS,
+                                    limit_detail,
+                                    "payload_too_large",
+                                )
+                                raise _StreamBodyTooLargeError()
+                            if is_multipart and chunk:
+                                try:
+                                    _count_multipart_parts(chunk, more_body=more_body)
+                                except _StreamTooManyPartsError:
+                                    abort_error = (
+                                        status.HTTP_400_BAD_REQUEST,
+                                        f"Multipart upload exceeds maximum allowed {max_parts} part(s) for {path}.",
+                                        "bad_request",
+                                    )
+                                    raise
+                        return message
+
+                    async def guarded_send(message: dict[str, Any]) -> None:
+                        nonlocal override_sent
+                        if abort_error is not None:
+                            if not override_sent and message.get("type") == "http.response.start":
+                                override_sent = True
+                                code, detail, reason = abort_error
+                                await self._send_rejection(send, code, detail, reason=reason)
+                            return
+                        await send(message)
+
                     try:
                         await self.app(scope, guarded_receive, guarded_send)
-                    except _StreamBodyTooLargeError:
-                        if not override_sent:
+                    except (
+                        _StreamBodyTooLargeError,
+                        _StreamBodyReadTimeoutError,
+                        _StreamTooManyPartsError,
+                    ):
+                        if not override_sent and abort_error is not None:
                             override_sent = True
-                            await self._send_rejection(
-                                send,
-                                HTTP_413_STATUS,
-                                limit_detail,
-                            )
+                            code, detail, reason = abort_error
+                            await self._send_rejection(send, code, detail, reason=reason)
                     finally:
                         sem.release()
                     return
@@ -1527,6 +1667,7 @@ def create_app(
     rate_limiter: RateLimiter | None = None,
     *,
     admission_timeout: float = DEFAULT_ADMISSION_TIMEOUT_SECONDS,
+    body_read_timeout: float | None = None,
 ) -> FastAPI:
     """Create a configured, thread-safe FastAPI EdgeVision inference application."""
     disable_docs = _is_truthy_env(DISABLE_DOCS_ENV_VAR)
@@ -1819,6 +1960,7 @@ def create_app(
         rate_limiter=limiter,
         max_in_flight=max_in_flight,
         admission_timeout=admission_timeout,
+        body_read_timeout=body_read_timeout,
     )
     application.add_middleware(_SecurityAndCorrelationMiddleware, metrics=metrics)
     application.state.rate_limiter = limiter

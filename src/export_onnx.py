@@ -102,10 +102,35 @@ def compute_calib_sha256(image_paths: Sequence[Path | str]) -> str:
     return digest.hexdigest()
 
 
+def _resolve_git_dirs(root: Path) -> tuple[Path, Path] | None:
+    dot_git = root / ".git"
+    if dot_git.is_dir():
+        return dot_git, dot_git
+    if dot_git.is_file():
+        line = dot_git.read_text(encoding="utf-8", errors="ignore").strip()
+        if line.startswith("gitdir:"):
+            raw_gitdir = line[len("gitdir:") :].strip()
+            git_dir = Path(raw_gitdir)
+            if not git_dir.is_absolute():
+                git_dir = (root / git_dir).resolve()
+            commondir_file = git_dir / "commondir"
+            common_dir = git_dir
+            if commondir_file.is_file():
+                raw_common = commondir_file.read_text(encoding="utf-8", errors="ignore").strip()
+                if raw_common:
+                    cpath = Path(raw_common)
+                    common_dir = cpath if cpath.is_absolute() else (git_dir / cpath).resolve()
+            return git_dir, common_dir
+    return None
+
+
 def get_git_commit(repo_root: Path | None = None) -> str:
-    """Read current git commit SHA from .git metadata without spawning a subprocess."""
+    """Read current git commit SHA from .git directory or worktree gitdir file without subprocess."""
     root = repo_root or Path(__file__).resolve().parent.parent
-    git_dir = root / ".git"
+    dirs = _resolve_git_dirs(root)
+    if dirs is None:
+        return "unknown"
+    git_dir, common_dir = dirs
     head_file = git_dir / "HEAD"
     if not head_file.is_file():
         return "unknown"
@@ -114,18 +139,20 @@ def get_git_commit(repo_root: Path | None = None) -> str:
         return "unknown"
     if head_text.startswith("ref: "):
         ref_rel = head_text[5:].strip()
-        ref_file = git_dir / ref_rel
-        if ref_file.is_file():
-            sha = ref_file.read_text(encoding="utf-8", errors="ignore").strip()
-            return sha or "unknown"
-        packed_refs = git_dir / "packed-refs"
-        if packed_refs.is_file():
-            for line in packed_refs.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if not line or line.startswith(("#", "^")):
-                    continue
-                parts = line.split(" ", 1)
-                if len(parts) == 2 and parts[1].strip() == ref_rel:
-                    return parts[0].strip()
+        for base_dir in (git_dir, common_dir):
+            ref_file = base_dir / ref_rel
+            if ref_file.is_file():
+                sha = ref_file.read_text(encoding="utf-8", errors="ignore").strip()
+                if sha:
+                    return sha
+            packed_refs = base_dir / "packed-refs"
+            if packed_refs.is_file():
+                for line in packed_refs.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if not line or line.startswith(("#", "^")):
+                        continue
+                    parts = line.split(" ", 1)
+                    if len(parts) == 2 and parts[1].strip() == ref_rel:
+                        return parts[0].strip()
         return "unknown"
     return head_text
 
@@ -145,6 +172,7 @@ def write_quant_manifest(
     calib_images: Sequence[Path | str],
     per_channel: bool,
     quant_format: QuantFormat,
+    imgsz: int = 640,
     num_calib: int | None = None,
     calib_method: str = "minmax",
     calib_sha256: str | None = None,
@@ -161,11 +189,17 @@ def write_quant_manifest(
         resolved_calib_sha = ""
 
     weights_file = Path(weights)
+    if not weights_file.is_file():
+        raise FileNotFoundError(
+            f"Cannot write quantization manifest: source weights file not found at {weights_file}"
+        )
+
     payload: dict[str, Any] = {
         "model_sha256": compute_file_sha256(int8_output_path),
         "fp32_sha256": compute_file_sha256(fp32_model_path) if fp32_model_path.is_file() else "",
         "weights": str(weights),
-        "weights_sha256": compute_file_sha256(weights_file) if weights_file.is_file() else "",
+        "weights_sha256": compute_file_sha256(weights_file),
+        "imgsz": int(imgsz),
         "num_calib": int(num_calib) if num_calib is not None else len(calib_names),
         "calib_method": calib_method.lower(),
         "calib_sha256": resolved_calib_sha,
@@ -640,6 +674,7 @@ def run_export_pipeline(args: argparse.Namespace) -> tuple[Path, Path]:
         calib_images=fed_paths,
         per_channel=per_channel,
         quant_format=qfmt,
+        imgsz=args.imgsz,
         num_calib=samples_fed,
         calib_method=args.calib_method,
     )
