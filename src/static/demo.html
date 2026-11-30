@@ -1,0 +1,696 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>EdgeVision-Bench — Interactive CPU Inference</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0d12;
+      --surface: #131722;
+      --surface-elevated: #191f2e;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text: #f3f5f8;
+      --text-muted: #9aa4b5;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --seg-pre: #38bdf8;
+      --seg-inf: #10b981;
+      --seg-post: #a78bfa;
+      --danger: #f87171;
+      --danger-bg: rgba(248, 113, 113, 0.12);
+      --radius-lg: 14px;
+      --radius-md: 10px;
+      --radius-sm: 7px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --transition: 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: var(--font-sans);
+      background: radial-gradient(circle at top right, rgba(59, 130, 246, 0.08), transparent 45%), var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .shell {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 24px 20px 36px;
+    }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 1.25rem;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }
+
+    .brand span {
+      font-size: 0.85rem;
+      color: var(--text-muted);
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--text-muted);
+    }
+
+    .status-dot.ready { background: var(--seg-inf); }
+    .status-dot.warn { background: #fbbf24; }
+
+    .workspace {
+      display: grid;
+      grid-template-columns: 320px minmax(0, 1fr);
+      gap: 18px;
+      align-items: start;
+    }
+
+    @media (max-width: 900px) {
+      .workspace { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 18px;
+    }
+
+    .dropzone {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-height: 138px;
+      padding: 16px;
+      text-align: center;
+      border: 1.5px dashed var(--border-strong);
+      border-radius: var(--radius-md);
+      background: var(--surface-elevated);
+      cursor: pointer;
+      transition: border-color var(--transition), background-color var(--transition), transform var(--transition);
+    }
+
+    .dropzone:hover,
+    .dropzone:focus-within,
+    .dropzone.dragover {
+      border-color: var(--accent);
+      background: rgba(59, 130, 246, 0.08);
+    }
+
+    .dropzone input[type="file"] {
+      position: absolute;
+      inset: 0;
+      opacity: 0;
+      cursor: pointer;
+    }
+
+    .dropzone-title {
+      font-size: 0.92rem;
+      font-weight: 500;
+    }
+
+    .dropzone-sub {
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      word-break: break-word;
+    }
+
+    .control-group {
+      margin-top: 16px;
+    }
+
+    .control-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 6px;
+      font-size: 0.84rem;
+    }
+
+    .control-row label {
+      color: var(--text-muted);
+    }
+
+    .mono-val {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--text);
+      font-size: 0.82rem;
+    }
+
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    input[type="password"] {
+      width: 100%;
+      padding: 9px 11px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--surface-elevated);
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      outline: none;
+      transition: border-color var(--transition);
+    }
+
+    input[type="password"]:focus {
+      border-color: var(--accent);
+    }
+
+    .btn-primary {
+      width: 100%;
+      margin-top: 18px;
+      padding: 10px 14px;
+      border: none;
+      border-radius: var(--radius-md);
+      background: var(--accent);
+      color: #ffffff;
+      font-family: var(--font-sans);
+      font-size: 0.9rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color var(--transition), transform var(--transition), opacity var(--transition);
+    }
+
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+    .btn-primary:active:not(:disabled) { transform: scale(0.99); }
+    .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .error-banner {
+      display: none;
+      margin-top: 14px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid rgba(248, 113, 113, 0.35);
+      background: var(--danger-bg);
+      color: var(--danger);
+      font-size: 0.82rem;
+      word-break: break-word;
+    }
+
+    .error-banner.visible { display: block; }
+
+    .stage-card {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .canvas-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 360px;
+      max-height: 620px;
+      overflow: hidden;
+      border-radius: var(--radius-md);
+      background: #090b0f;
+      border: 1px solid var(--border);
+    }
+
+    canvas {
+      display: block;
+      max-width: 100%;
+      max-height: 600px;
+    }
+
+    .empty-stage {
+      position: absolute;
+      padding: 20px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 0.9rem;
+      pointer-events: none;
+    }
+
+    .metrics-block {
+      padding: 14px;
+      border-radius: var(--radius-md);
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+    }
+
+    .metrics-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      margin-bottom: 10px;
+      font-size: 0.84rem;
+    }
+
+    .latency-bar {
+      display: flex;
+      width: 100%;
+      height: 10px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: rgba(255, 255, 255, 0.06);
+    }
+
+    .seg {
+      height: 100%;
+      transition: width var(--transition);
+    }
+
+    .seg.pre { background: var(--seg-pre); }
+    .seg.inf { background: var(--seg-inf); }
+    .seg.post { background: var(--seg-post); }
+
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      margin-top: 10px;
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .swatch {
+      width: 8px;
+      height: 8px;
+      border-radius: 2px;
+    }
+
+    .detections-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .det-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-elevated);
+      font-size: 0.78rem;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .det-swatch {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      * {
+        transition-duration: 0.001ms !important;
+        animation-duration: 0.001ms !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <h1>EdgeVision-Bench</h1>
+        <span>CPU ONNX Runtime Detection Demo</span>
+      </div>
+      <div class="status-pill" id="healthPill">
+        <span class="status-dot" id="healthDot"></span>
+        <span id="healthText">Checking /health...</span>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <section class="card" aria-label="Inference Controls">
+        <div class="dropzone" id="dropzone">
+          <input id="fileInput" type="file" accept="image/jpeg,image/png,image/webp,image/bmp" />
+          <span class="dropzone-title">Drop an image or click to browse</span>
+          <span class="dropzone-sub" id="fileLabel">JPEG, PNG, WEBP, or BMP (max 10 MiB)</span>
+        </div>
+
+        <div class="control-group">
+          <div class="control-row">
+            <label for="confSlider">conf_thres</label>
+            <span class="mono-val" id="confValue">0.25</span>
+          </div>
+          <input id="confSlider" type="range" min="0.05" max="0.95" step="0.05" value="0.25" />
+        </div>
+
+        <div class="control-group">
+          <div class="control-row">
+            <label for="iouSlider">iou_thres</label>
+            <span class="mono-val" id="iouValue">0.45</span>
+          </div>
+          <input id="iouSlider" type="range" min="0.10" max="0.95" step="0.05" value="0.45" />
+        </div>
+
+        <div class="control-group">
+          <div class="control-row">
+            <label for="apiKeyInput">X-API-Key (optional)</label>
+          </div>
+          <input id="apiKeyInput" type="password" autocomplete="off" placeholder="Required only if server auth is enabled" />
+        </div>
+
+        <button class="btn-primary" id="runBtn" type="button" disabled>Run Detection</button>
+        <div class="error-banner" id="errorBanner" role="alert"></div>
+      </section>
+
+      <section class="card stage-card" aria-label="Detection Output">
+        <div class="canvas-wrap" id="canvasWrap">
+          <canvas id="outputCanvas"></canvas>
+          <div class="empty-stage" id="emptyStage">Upload an image to inspect live CPU detections and stage latency.</div>
+        </div>
+
+        <div class="metrics-block">
+          <div class="metrics-header">
+            <strong id="summaryText">Ready</strong>
+            <span class="mono-val" id="requestIdText">request_id: —</span>
+          </div>
+          <div class="latency-bar" aria-label="Stage Latency Breakdown">
+            <div class="seg pre" id="segPre" style="width: 0%"></div>
+            <div class="seg inf" id="segInf" style="width: 0%"></div>
+            <div class="seg post" id="segPost" style="width: 0%"></div>
+          </div>
+          <div class="legend">
+            <span class="legend-item"><span class="swatch" style="background: var(--seg-pre)"></span><span id="preText">preprocess_ms: —</span></span>
+            <span class="legend-item"><span class="swatch" style="background: var(--seg-inf)"></span><span id="infText">inference_ms: —</span></span>
+            <span class="legend-item"><span class="swatch" style="background: var(--seg-post)"></span><span id="postText">postprocess_ms: —</span></span>
+            <span class="legend-item"><span id="totalText">total_ms: —</span></span>
+          </div>
+        </div>
+
+        <div class="detections-list" id="detectionsList"></div>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    (() => {
+      const PALETTE = [
+        "#38bdf8", "#10b981", "#f59e0b", "#a78bfa",
+        "#fb7185", "#22d3ee", "#facc15", "#60a5fa",
+      ];
+
+      const dropzone = document.getElementById("dropzone");
+      const fileInput = document.getElementById("fileInput");
+      const fileLabel = document.getElementById("fileLabel");
+      const confSlider = document.getElementById("confSlider");
+      const confValue = document.getElementById("confValue");
+      const iouSlider = document.getElementById("iouSlider");
+      const iouValue = document.getElementById("iouValue");
+      const apiKeyInput = document.getElementById("apiKeyInput");
+      const runBtn = document.getElementById("runBtn");
+      const errorBanner = document.getElementById("errorBanner");
+      const canvas = document.getElementById("outputCanvas");
+      const canvasWrap = document.getElementById("canvasWrap");
+      const emptyStage = document.getElementById("emptyStage");
+      const summaryText = document.getElementById("summaryText");
+      const requestIdText = document.getElementById("requestIdText");
+      const segPre = document.getElementById("segPre");
+      const segInf = document.getElementById("segInf");
+      const segPost = document.getElementById("segPost");
+      const preText = document.getElementById("preText");
+      const infText = document.getElementById("infText");
+      const postText = document.getElementById("postText");
+      const totalText = document.getElementById("totalText");
+      const detectionsList = document.getElementById("detectionsList");
+      const healthDot = document.getElementById("healthDot");
+      const healthText = document.getElementById("healthText");
+
+      let selectedFile = null;
+      let loadedImage = null;
+      let debounceTimer = null;
+      let activeController = null;
+
+      function classColor(classId) {
+        return PALETTE[Math.abs(Number(classId) || 0) % PALETTE.length];
+      }
+
+      function showError(msg) {
+        if (!msg) {
+          errorBanner.textContent = "";
+          errorBanner.classList.remove("visible");
+          return;
+        }
+        errorBanner.textContent = msg;
+        errorBanner.classList.add("visible");
+      }
+
+      function drawScene(detections) {
+        if (!loadedImage) return;
+        const maxW = Math.max(280, canvasWrap.clientWidth - 2);
+        const maxH = 580;
+        const scale = Math.min(maxW / loadedImage.naturalWidth, maxH / loadedImage.naturalHeight, 1.5);
+        const cssW = Math.max(1, Math.round(loadedImage.naturalWidth * scale));
+        const cssH = Math.max(1, Math.round(loadedImage.naturalHeight * scale));
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+        canvas.style.width = `${cssW}px`;
+        canvas.style.height = `${cssH}px`;
+        canvas.width = Math.round(cssW * dpr);
+        canvas.height = Math.round(cssH * dpr);
+
+        const ctx = canvas.getContext("2d");
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, cssW, cssH);
+        ctx.drawImage(loadedImage, 0, 0, cssW, cssH);
+
+        const sx = cssW / loadedImage.naturalWidth;
+        const sy = cssH / loadedImage.naturalHeight;
+        const sorted = [...(detections || [])].sort((a, b) => {
+          const areaA = (a.bbox[2] - a.bbox[0]) * (a.bbox[3] - a.bbox[1]);
+          const areaB = (b.bbox[2] - b.bbox[0]) * (b.bbox[3] - b.bbox[1]);
+          return areaB - areaA;
+        });
+
+        ctx.font = "600 12px -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif";
+        ctx.textBaseline = "top";
+
+        for (const det of sorted) {
+          const [bx1, by1, bx2, by2] = det.bbox;
+          const x = bx1 * sx;
+          const y = by1 * sy;
+          const w = Math.max(1, (bx2 - bx1) * sx);
+          const h = Math.max(1, (by2 - by1) * sy);
+          const color = classColor(det.class_id);
+
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = color;
+          ctx.strokeRect(x, y, w, h);
+
+          const label = `${det.class_name} ${Number(det.confidence).toFixed(2)}`;
+          const padX = 6;
+          const pillH = 20;
+          const pillW = Math.min(cssW, ctx.measureText(label).width + padX * 2);
+          const pillX = Math.max(0, Math.min(x, cssW - pillW));
+          const pillY = y - pillH >= 0 ? y - pillH : Math.min(cssH - pillH, y);
+
+          ctx.fillStyle = color;
+          ctx.fillRect(pillX, pillY, pillW, pillH);
+          ctx.fillStyle = "#0b0d12";
+          ctx.fillText(label, pillX + padX, pillY + 3);
+        }
+      }
+
+      function renderMetrics(data, reqId) {
+        const pre = Number(data.preprocess_ms || 0);
+        const inf = Number(data.inference_ms || 0);
+        const post = Number(data.postprocess_ms || 0);
+        const sum = Math.max(pre + inf + post, 0.001);
+
+        segPre.style.width = `${(pre / sum) * 100}%`;
+        segInf.style.width = `${(inf / sum) * 100}%`;
+        segPost.style.width = `${(post / sum) * 100}%`;
+
+        preText.textContent = `preprocess_ms: ${pre.toFixed(2)}`;
+        infText.textContent = `inference_ms: ${inf.toFixed(2)}`;
+        postText.textContent = `postprocess_ms: ${post.toFixed(2)}`;
+        totalText.textContent = `total_ms: ${Number(data.total_ms || 0).toFixed(2)}`;
+        summaryText.textContent = `${data.model} — ${data.count} detection${data.count === 1 ? "" : "s"}`;
+        requestIdText.textContent = `request_id: ${reqId || "—"}`;
+
+        detectionsList.textContent = "";
+        for (const det of data.detections || []) {
+          const chip = document.createElement("span");
+          chip.className = "det-chip";
+          const dot = document.createElement("span");
+          dot.className = "det-swatch";
+          dot.style.backgroundColor = classColor(det.class_id);
+          const txt = document.createElement("span");
+          txt.textContent = `${det.class_name} ${(Number(det.confidence) * 100).toFixed(1)}%`;
+          chip.appendChild(dot);
+          chip.appendChild(txt);
+          detectionsList.appendChild(chip);
+        }
+      }
+
+      async function runInference() {
+        if (!selectedFile) return;
+        if (activeController) activeController.abort();
+        activeController = new AbortController();
+
+        showError("");
+        runBtn.disabled = true;
+        runBtn.textContent = "Running...";
+
+        const form = new FormData();
+        form.append("file", selectedFile);
+
+        const headers = {};
+        const key = apiKeyInput.value.trim();
+        if (key) headers["X-API-Key"] = key;
+
+        const conf = Number(confSlider.value).toFixed(2);
+        const iou = Number(iouSlider.value).toFixed(2);
+
+        try {
+          const resp = await fetch(`/detect?conf_thres=${conf}&iou_thres=${iou}`, {
+            method: "POST",
+            headers,
+            body: form,
+            signal: activeController.signal,
+          });
+          const reqId = resp.headers.get("x-request-id") || "";
+          const payload = await resp.json().catch(() => ({}));
+          if (!resp.ok) {
+            throw new Error(`HTTP ${resp.status}: ${payload.detail || resp.statusText}`);
+          }
+          drawScene(payload.detections);
+          renderMetrics(payload, reqId);
+        } catch (err) {
+          if (err.name !== "AbortError") {
+            showError(err.message || "Inference request failed.");
+          }
+        } finally {
+          runBtn.disabled = !selectedFile;
+          runBtn.textContent = "Run Detection";
+        }
+      }
+
+      function handleFile(file) {
+        if (!file) return;
+        selectedFile = file;
+        fileLabel.textContent = `${file.name} (${(file.size / 1024).toFixed(1)} KiB)`;
+        runBtn.disabled = false;
+
+        const objectUrl = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => {
+          URL.revokeObjectURL(objectUrl);
+          loadedImage = img;
+          emptyStage.style.display = "none";
+          drawScene([]);
+          runInference();
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(objectUrl);
+          showError("Could not preview selected file in browser; sending to API.");
+          runInference();
+        };
+        img.src = objectUrl;
+      }
+
+      function scheduleRerun() {
+        if (!selectedFile) return;
+        clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(runInference, 120);
+      }
+
+      fileInput.addEventListener("change", (e) => handleFile(e.target.files[0]));
+      dropzone.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        dropzone.classList.add("dragover");
+      });
+      dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+      dropzone.addEventListener("drop", (e) => {
+        e.preventDefault();
+        dropzone.classList.remove("dragover");
+        if (e.dataTransfer && e.dataTransfer.files[0]) {
+          handleFile(e.dataTransfer.files[0]);
+        }
+      });
+
+      confSlider.addEventListener("input", () => {
+        confValue.textContent = Number(confSlider.value).toFixed(2);
+        scheduleRerun();
+      });
+      iouSlider.addEventListener("input", () => {
+        iouValue.textContent = Number(iouSlider.value).toFixed(2);
+        scheduleRerun();
+      });
+      runBtn.addEventListener("click", runInference);
+
+      fetch("/health")
+        .then((r) => r.json())
+        .then((h) => {
+          if (h.model_loaded) {
+            healthDot.classList.add("ready");
+            healthText.textContent = `${h.model} (ready)`;
+          } else {
+            healthDot.classList.add("warn");
+            healthText.textContent = "No model loaded";
+          }
+        })
+        .catch(() => {
+          healthDot.classList.add("warn");
+          healthText.textContent = "/health unavailable";
+        });
+    })();
+  </script>
+</body>
+</html>

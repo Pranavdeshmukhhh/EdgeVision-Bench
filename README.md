@@ -7,7 +7,11 @@
 
 **EdgeVision-Bench** is a reproducible CPU object detection benchmark and hardened production FastAPI inference service comparing **PyTorch FP32**, **ONNX Runtime FP32**, and **ONNX Runtime Static INT8 (Per-Channel QDQ)** across identical letterbox preprocessing, class-isolated Non-Maximum Suppression (NMS), and leak-free held-out **COCO128** ground-truth evaluation.
 
+![Side-by-Side ONNX FP32 vs Static INT8 Detection Proof](benchmarks/visual_diff.png)
+*Held-out COCO128 `[64:]` detection proof rendered through `src.vision_core`: `ONNX Static INT8` shrinks footprint **3.52x** (`12.24 MB -> 3.48 MB`) while preserving clean detections at lower CPU latency.*
+
 ![EdgeVision-Bench Pareto Chart](benchmarks/pareto_chart.svg)
+*Multi-backend Pareto frontier across pure inference FPS, disk footprint (MB), and held-out COCO128 `mAP@50` (`[64:]`, zero calibration leakage).*
 
 ---
 
@@ -20,7 +24,7 @@
 * **Fortress API & Observability (`src/app.py` + `Dockerfile`):**
   * Plain synchronous `def` routes (`/health`, `/metrics`, `/detect`, `/detect/batch`) executing in Starlette's worker threadpool, served in Docker with `--no-server-header --limit-concurrency 32 --timeout-keep-alive 5`.
   * Dual `Content-Length` + streaming `Transfer-Encoding: chunked` ASGI `HTTP 413` guard (`10 MiB` per-file cap), pre-decode `struct` image header parser rejecting `> 33.5 MP` bombs (`PNG`/`BMP`/`JPEG`/`WEBP`) **before** `cv2.imdecode()`, magic-byte validation (`HTTP 415`), filename traversal/control-char sanitization, and `8`-image batch cap.
-  * Constant-time `X-API-Key` auth (`HTTP 401`) on inference routes **and** `/metrics`, pluggable `RateLimiter` `Protocol` (`InMemoryRateLimiter` `60 req/min` -> `HTTP 429`), `EDGEVISION_DISABLE_DOCS=1` OpenAPI/Swagger lock, strict security headers (`nosniff`, `DENY`, `no-store`, `default-src 'none'`), UUIDv4 `X-Request-ID` correlation in headers + JSON logs, and cardinality-bounded Prometheus `/metrics` (`__unmatched__` path collapsing).
+  * Constant-time `X-API-Key` auth (`HTTP 401`) on inference routes **and** `/metrics`, pluggable `RateLimiter` `Protocol` (`InMemoryRateLimiter` `60 req/min` -> `HTTP 429`), `EDGEVISION_DISABLE_DOCS=1` lock (disables `/demo`, `/docs`, `/redoc`, `/openapi.json`), strict security headers (`nosniff`, `DENY`, `no-store`, `default-src 'none'` on all API routes with self-contained CSP scoped strictly to `/demo`), UUIDv4 `X-Request-ID` correlation in headers + JSON logs, and cardinality-bounded Prometheus `/metrics` (`__unmatched__` path collapsing).
   * Automated CI security gates: `ruff`, `bandit -r src`, `pip-audit -r requirements.txt`, `pytest --cov`, and `docker build`.
 
 ---
@@ -132,19 +136,22 @@ Output filenames derive dynamically from the `--weights` stem (`yolov8n.pt` -> `
 python -m src.export_onnx --weights yolov8n.pt --calib-dir datasets/coco128/images/train2017 --num-calib 64 --per-channel --dynamic
 ```
 
-### 3. Run the Hardened FastAPI Service (Bound to Loopback `127.0.0.1:8000`)
+### 3. Run the Interactive Demo & Hardened FastAPI Service (Bound to Loopback `127.0.0.1:8000`)
+
+Launch locally and open the single-file zero-CDN web demo at [http://127.0.0.1:8000/demo](http://127.0.0.1:8000/demo) (drag-and-drop image upload, live `conf_thres` / `iou_thres` sliders, optional `X-API-Key`, HTML5 `<canvas>` overlay, and live segmented `preprocess_ms` / `inference_ms` / `postprocess_ms` bar):
 
 ```bash
-export EDGEVISION_API_KEY="replace-with-strong-secret"
 export EDGEVISION_MODEL_PATH="models/yolov8n_int8_static.onnx"
 export EDGEVISION_INTRA_THREADS="4"
 export EDGEVISION_MAX_CONCURRENT_INFERENCES="2"
-export EDGEVISION_DISABLE_DOCS="1"  # Disable /docs, /redoc, /openapi.json in production
 
 uvicorn src.app:app --host 127.0.0.1 --port 8000
 ```
 
-Query endpoints:
+In production API-only deployments, set `EDGEVISION_API_KEY="<strong-secret>"` and `EDGEVISION_DISABLE_DOCS="1"` to lock down `/demo`, `/docs`, `/redoc`, and `/openapi.json` (`404`) while keeping `/detect`, `/detect/batch`, and `/metrics` enforcing strict `default-src 'none'` CSP.
+
+<details>
+<summary>API Request Examples (<code>curl</code>)</summary>
 
 ```bash
 # Health check & authenticated Prometheus text metrics
@@ -154,16 +161,20 @@ curl -H "X-API-Key: replace-with-strong-secret" http://127.0.0.1:8000/metrics
 # Single-image inference (validates JPEG/PNG/WEBP/BMP magic bytes; returns X-Request-ID & stage timings)
 curl -X POST "http://127.0.0.1:8000/detect?conf_thres=0.25&iou_thres=0.45" \
   -H "X-API-Key: replace-with-strong-secret" \
-  -F "file=@datasets/coco128/images/train2017/000000000009.jpg"
+  -F "file=@datasets/coco128/images/train2017/000000000532.jpg"
 
 # True dynamic-batch inference (up to 8 images stacked into one session.run() call)
 curl -X POST "http://127.0.0.1:8000/detect/batch" \
   -H "X-API-Key: replace-with-strong-secret" \
-  -F "files=@datasets/coco128/images/train2017/000000000009.jpg" \
-  -F "files=@datasets/coco128/images/train2017/000000000025.jpg"
+  -F "files=@datasets/coco128/images/train2017/000000000532.jpg" \
+  -F "files=@datasets/coco128/images/train2017/000000000605.jpg"
 ```
 
-### 4. Run via Non-Root Docker Container
+</details>
+
+### 4. Deploy via Docker / Hugging Face Spaces
+
+Build and run the non-root container locally (`http://127.0.0.1:8000/demo` or API-only with `EDGEVISION_DISABLE_DOCS=1`):
 
 ```bash
 docker build -t edgevision-bench:latest .
@@ -174,11 +185,16 @@ docker run --rm -p 127.0.0.1:8000:8000 \
   edgevision-bench:latest
 ```
 
-### 5. Reproduce Benchmarks, Security Scans & Tests
+> **Hugging Face Spaces / Cloud Docker Note:** Push this repo as a Docker Space with `app_port: 8000` (leave `EDGEVISION_DISABLE_DOCS` unset to expose `/demo`), bake `models/yolov8n_int8_static.onnx` into `/app/models/` or mount a volume, and set `EDGEVISION_API_KEY` as a Space Secret when restricting access.
+
+### 5. Reproduce Benchmarks, Visual Proof, Security Scans & Tests
 
 ```bash
 # Run 5-trial shuffled disjoint benchmark + batching + thread sweep + ORT profiler
 python benchmarks/run_edge_bench.py --weights yolov8n.pt --imgsz 640 --warmup 10 --trials 5 --seed 42 --disjoint-split
+
+# Regenerate side-by-side held-out FP32 vs Static INT8 detection proof
+python benchmarks/generate_visual_diff.py
 
 # Lint, security checks, and deterministic test suite with coverage
 ruff check src tests benchmarks

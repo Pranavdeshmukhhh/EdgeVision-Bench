@@ -17,6 +17,12 @@ from fastapi.testclient import TestClient
 from onnx import TensorProto, helper
 from onnxruntime.quantization import QuantFormat
 
+from benchmarks.generate_visual_diff import (
+    HEADER_HEIGHT_PX,
+    class_color_bgr,
+    compose_side_by_side,
+    draw_detections_panel,
+)
 from benchmarks.run_edge_bench import (
     get_process_rss_mb,
     render_pareto_svg,
@@ -1084,3 +1090,76 @@ def test_lifespan_warmup_semaphore_and_qoperator_export(
     )
     info = verify_onnx_int8_graph(qop_out)
     assert info["qlinear_nodes"] >= 1 and info["int8_uint8_initializers"] >= 1
+
+
+def test_interactive_demo_route_and_scoped_csp(
+    deterministic_onnx_path: Path,
+    sample_jpg_bytes: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /demo serves self-contained HTML + scoped CSP only when docs are enabled."""
+    monkeypatch.delenv(DISABLE_DOCS_ENV_VAR, raising=False)
+    app = create_app(model_path=deterministic_onnx_path)
+    client = TestClient(app)
+
+    demo_resp = client.get("/demo")
+    assert demo_resp.status_code == 200
+    assert demo_resp.headers["content-type"].startswith("text/html")
+    assert (
+        demo_resp.headers["content-security-policy"]
+        == "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' blob: data:"
+    )
+    assert demo_resp.headers["x-content-type-options"] == "nosniff"
+    assert demo_resp.headers["x-frame-options"] == "DENY"
+    assert demo_resp.headers["cache-control"] == "no-store"
+    assert "<canvas" in demo_resp.text and "preprocess_ms" in demo_resp.text
+
+    # API routes retain strict default-src 'none' CSP
+    assert client.get("/health").headers["content-security-policy"] == "default-src 'none'"
+    r_detect = client.post("/detect", files={"file": ("f.jpg", sample_jpg_bytes, "image/jpeg")})
+    assert r_detect.status_code == 200
+    assert r_detect.headers["content-security-policy"] == "default-src 'none'"
+
+    metrics_resp = client.get("/metrics")
+    assert metrics_resp.headers["content-security-policy"] == "default-src 'none'"
+    assert 'edgevision_requests_total{path="/demo",status="200"} 1' in metrics_resp.text
+
+    # EDGEVISION_DISABLE_DOCS=1 disables /demo alongside /docs, /redoc, /openapi.json
+    monkeypatch.setenv(DISABLE_DOCS_ENV_VAR, "1")
+    locked_client = TestClient(create_app(model_path=deterministic_onnx_path))
+    locked_demo = locked_client.get("/demo")
+    assert locked_demo.status_code == 404
+    assert locked_demo.headers["content-security-policy"] == "default-src 'none'"
+
+
+def test_generate_visual_diff_rendering(
+    tmp_path: Path,
+    rng: np.random.Generator,
+) -> None:
+    """Verify visual diff panel renderer handles edge-clamped pills and side-by-side layout."""
+    frame = rng.integers(0, 256, size=(240, 320, 3), dtype=np.uint8)
+    dets = [
+        {"bbox": [4.0, 0.0, 120.0, 95.0], "confidence": 0.91, "class_id": 5, "class_name": "bus"},
+        {"bbox": [60.0, 40.0, 110.0, 180.0], "confidence": 0.88, "class_id": 0, "class_name": "person"},
+    ]
+    assert class_color_bgr(0) == class_color_bgr(8)
+    left = draw_detections_panel(
+        frame,
+        dets,
+        header_title="ONNX FP32: 12.24 MB | 54.3 ms",
+        header_subtitle="2 detections",
+        accent_bgr=(235, 160, 52),
+    )
+    right = draw_detections_panel(
+        frame,
+        dets[:1],
+        header_title="ONNX Static INT8: 3.48 MB | 42.8 ms",
+        header_subtitle="1 detection",
+        accent_bgr=(129, 185, 16),
+    )
+    combined = compose_side_by_side(left, right, divider_px=4)
+    out_png = tmp_path / "visual_diff.png"
+    assert cv2.imwrite(str(out_png), combined)
+    loaded = cv2.imread(str(out_png))
+    assert loaded is not None
+    assert loaded.shape == (240 + HEADER_HEIGHT_PX, 320 * 2 + 4, 3)

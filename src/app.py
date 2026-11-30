@@ -33,7 +33,7 @@ from fastapi import (
     UploadFile,
     status,
 )
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from src.vision_core import (
@@ -61,6 +61,7 @@ MAX_CONCURRENT_INFERENCES_ENV_VAR: str = "EDGEVISION_MAX_CONCURRENT_INFERENCES"
 
 ALLOWED_METRIC_PATHS: frozenset[str] = frozenset({
     "/health",
+    "/demo",
     "/detect",
     "/detect/batch",
     "/metrics",
@@ -73,16 +74,25 @@ DEFAULT_MODEL_CANDIDATES: tuple[Path, ...] = (
     Path("models/yolov8n_int8_static.onnx"),
     Path("models/yolov8n_fp32.onnx"),
 )
+_DEMO_HTML_PATH: Path = Path(__file__).resolve().parent / "static" / "demo.html"
 
 _REQUEST_ID_CTX: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "edgevision_request_id", default=None
 )
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
-_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
+_BASE_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
     (b"x-content-type-options", b"nosniff"),
     (b"x-frame-options", b"DENY"),
     (b"cache-control", b"no-store"),
-    (b"content-security-policy", b"default-src 'none'"),
+)
+_API_CSP_HEADER: tuple[bytes, bytes] = (b"content-security-policy", b"default-src 'none'")
+_DEMO_CSP_HEADER: tuple[bytes, bytes] = (
+    b"content-security-policy",
+    b"default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' blob: data:",
+)
+_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
+    *_BASE_SECURITY_HEADERS,
+    _API_CSP_HEADER,
 )
 
 
@@ -692,6 +702,7 @@ class _SecurityAndCorrelationMiddleware:
                 break
         request_id = _normalize_request_id(incoming_id)
         path = scope.get("path", "/")
+        normalized_path = path.rstrip("/") or "/"
         token = _REQUEST_ID_CTX.set(request_id)
 
         async def send_with_headers(message: dict[str, Any]) -> None:
@@ -710,7 +721,13 @@ class _SecurityAndCorrelationMiddleware:
                         b"x-request-id",
                     }
                 ]
-                headers.extend(_SECURITY_HEADERS)
+                csp_header = (
+                    _DEMO_CSP_HEADER
+                    if normalized_path == "/demo" and status_code == status.HTTP_200_OK
+                    else _API_CSP_HEADER
+                )
+                headers.extend(_BASE_SECURITY_HEADERS)
+                headers.append(csp_header)
                 headers.append((b"x-request-id", request_id.encode("ascii")))
                 message["headers"] = headers
             await send(message)
@@ -987,6 +1004,17 @@ def create_app(
             providers=engine.providers if engine is not None else [],
             dynamic_batch=engine.supports_dynamic_batch if engine is not None else False,
         )
+
+    if not disable_docs:
+
+        @application.get("/demo", response_class=HTMLResponse, include_in_schema=False)
+        def interactive_demo() -> HTMLResponse:
+            if not _DEMO_HTML_PATH.is_file():
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Interactive demo asset is unavailable.",
+                )
+            return HTMLResponse(content=_DEMO_HTML_PATH.read_text(encoding="utf-8"))
 
     @application.get(
         "/metrics",
