@@ -124,8 +124,8 @@ jobs:
           onnx.checker.check_model(model)
           onnx.save(model, "/tmp/ci_models/test.onnx")
           '
-          docker run --rm -v /tmp/ci_models:/tmp/out --entrypoint python edgevision-bench:ci \
-            -c "import cv2, numpy as np; assert cv2.imwrite('/tmp/out/test.jpg', np.full((64, 64, 3), 128, dtype=np.uint8))"
+          docker run --rm --entrypoint python edgevision-bench:ci \
+            -c "import sys, cv2, numpy as np; ok, buf = cv2.imencode('.jpg', np.full((64, 64, 3), 128, dtype=np.uint8)); assert ok; sys.stdout.buffer.write(buf.tobytes())" > /tmp/ci_models/test.jpg
           chmod -R a+rX /tmp/ci_models
           CID=$(docker run -d -p 127.0.0.1:8001:8000 \
             -v /tmp/ci_models:/app/models:ro \
