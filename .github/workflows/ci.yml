@@ -18,10 +18,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
           cache: "pip"
@@ -35,22 +35,52 @@ jobs:
       - name: Run Ruff linter
         run: ruff check src tests benchmarks
 
-      - name: Run Bandit security scan
-        run: bandit -r src
+      - name: Run Mypy type checker
+        run: mypy src
 
-      - name: Audit serving dependencies (pip-audit)
-        run: pip-audit -r requirements.txt
+      - name: Run Bandit security scan
+        run: bandit -r src benchmarks
+
+      - name: Audit serving and dev dependencies (pip-audit)
+        run: |
+          pip-audit -r requirements.txt
+          pip-audit -r requirements-dev.txt
 
       - name: Run Pytest with coverage
-        run: pytest --cov=src --cov-report=term-missing --cov-fail-under=85
+        run: pytest -k "not smoke" --cov=src --cov-report=term-missing --cov-fail-under=85
 
   docker-build:
-    name: Docker Build (Ubuntu 24.04)
+    name: Docker Build & Live Smoke (Ubuntu 24.04)
     runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Build production serving image
         run: docker build -t edgevision-bench:ci .
+
+      - name: Smoke check container /livez (200) and /readyz (503 without model)
+        run: |
+          CID=$(docker run -d -p 127.0.0.1:8000:8000 -e EDGEVISION_ALLOW_UNAUTHENTICATED=1 edgevision-bench:ci)
+          trap 'docker logs "$CID" || true; docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+          python3 -c '
+          import time, urllib.error, urllib.request
+          for _ in range(30):
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:8000/livez", timeout=2) as r:
+                      if r.status == 200:
+                          print("/livez ->", r.status)
+                          break
+              except Exception:
+                  time.sleep(0.5)
+          else:
+              raise SystemExit("Container failed /livez check within 15s")
+          try:
+              urllib.request.urlopen("http://127.0.0.1:8000/readyz", timeout=2)
+              raise SystemExit("Expected /readyz 503 when no model is mounted, got 200")
+          except urllib.error.HTTPError as exc:
+              if exc.code != 503:
+                  raise SystemExit(f"Expected /readyz 503, got {exc.code}")
+              print("/readyz ->", exc.code)
+          '

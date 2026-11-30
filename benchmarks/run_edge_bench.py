@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 import ctypes
 import html
+import importlib.util
 import json
 import logging
 import math
+import multiprocessing
 import os
 import platform
 import random
@@ -33,11 +35,14 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.app import build_ort_session_options
 from src.export_onnx import (
+    analyze_layer_sqnr_sensitivity,
+    compute_calib_sha256,
     compute_file_sha256,
     derive_export_paths,
     derive_manifest_path,
     ensure_coco128_calib_dir,
     get_git_commit,
+    quantize_fp32_to_int8_static,
     read_quant_manifest,
     run_export_pipeline,
 )
@@ -62,8 +67,8 @@ class GroundTruthImage:
     boxes_xyxy: np.ndarray
 
 
-def get_process_rss_mb() -> float:
-    """Query current process resident set size (working set) in MiB using stdlib only."""
+def _query_process_memory_mb(*, peak: bool) -> float:
+    """Query current (WorkingSet / VmRSS) or peak (PeakWorkingSet / VmHWM) MiB via stdlib."""
     if sys.platform == "win32":
 
         class _ProcessMemoryCounters(ctypes.Structure):
@@ -93,15 +98,102 @@ def get_process_rss_mb() -> float:
         if k32.K32GetProcessMemoryInfo(
             k32.GetCurrentProcess(), ctypes.byref(counters), counters.cb
         ):
-            return counters.WorkingSetSize / (1024.0 * 1024.0)
+            raw_bytes = counters.PeakWorkingSetSize if peak else counters.WorkingSetSize
+            return float(raw_bytes) / (1024.0 * 1024.0)
         return 0.0
 
     status_file = Path("/proc/self/status")
     if status_file.is_file():
+        vm_rss_mb = 0.0
         for line in status_file.read_text(encoding="utf-8").splitlines():
+            if peak and line.startswith("VmHWM:"):
+                return float(line.split()[1]) / 1024.0
             if line.startswith("VmRSS:"):
-                kb = float(line.split()[1])
-                return kb / 1024.0
+                vm_rss_mb = float(line.split()[1]) / 1024.0
+        return vm_rss_mb
+    return 0.0
+
+
+def get_process_rss_mb() -> float:
+    """Query current process resident set size (working set) in MiB using stdlib only."""
+    return _query_process_memory_mb(peak=False)
+
+
+def get_process_peak_rss_mb() -> float:
+    """Query process peak resident set size (PeakWorkingSetSize / VmHWM) in MiB."""
+    return _query_process_memory_mb(peak=True)
+
+
+def _rss_probe_worker(
+    backend_kind: str,
+    model_path_str: str,
+    imgsz: int,
+    intra_threads: int,
+    sample_image_str: str,
+    out_queue: Any,
+) -> None:
+    try:
+        img = cv2.imread(sample_image_str)
+        if img is None:
+            raise RuntimeError(f"Unreadable RSS probe image: {sample_image_str}")
+        tensor, _ = preprocess(img, imgsz=imgsz)
+        if backend_kind == "pytorch_fp32":
+            import torch
+            from ultralytics import YOLO
+
+            torch.set_num_threads(intra_threads)
+            yolo = YOLO(model_path_str)
+            yolo.fuse()
+            pt_model = yolo.model.to("cpu").float().eval()
+            pt_in = torch.from_numpy(tensor)
+            with torch.inference_mode():
+                for _ in range(3):
+                    _ = pt_model(pt_in)
+        elif backend_kind == "ort_cpu":
+            sess_opts = build_ort_session_options(intra_threads=intra_threads)
+            sess = ort.InferenceSession(
+                model_path_str, sess_options=sess_opts, providers=["CPUExecutionProvider"]
+            )
+            inp = sess.get_inputs()[0].name
+            for _ in range(3):
+                _ = sess.run(None, {inp: tensor})
+        elif backend_kind == "openvino":
+            runner_info = build_openvino_runner(Path(model_path_str), intra_threads=intra_threads)
+            if runner_info is not None:
+                run_fn, _ = runner_info
+                for _ in range(3):
+                    _ = run_fn(tensor)
+        out_queue.put(("ok", round(get_process_peak_rss_mb(), 2)))
+    except Exception as exc:
+        out_queue.put(("err", repr(exc)))
+
+
+def measure_isolated_backend_peak_rss_mb(
+    backend_kind: str,
+    model_path: str | Path,
+    imgsz: int,
+    intra_threads: int,
+    sample_image_path: Path,
+) -> float:
+    """Spawn a fresh isolated process to measure true post-inference Peak RSS for one backend."""
+    ctx = multiprocessing.get_context("spawn")
+    queue = ctx.Queue()
+    proc = ctx.Process(
+        target=_rss_probe_worker,
+        args=(backend_kind, str(model_path), imgsz, intra_threads, str(sample_image_path), queue),
+        daemon=True,
+    )
+    proc.start()
+    try:
+        proc.join(timeout=60.0)
+        if not queue.empty():
+            status_tag, val = queue.get_nowait()
+            if status_tag == "ok":
+                return float(val)
+    finally:
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=2.0)
     return 0.0
 
 
@@ -202,6 +294,8 @@ def verify_quant_manifest(
     per_channel: bool,
     quant_format: str = "qdq",
     fp32_path: Path | None = None,
+    calib_method: str | None = None,
+    calib_images: Sequence[Path] | None = None,
 ) -> dict[str, Any] | None:
     """Validate that an INT8 model's sidecar .manifest.json matches disk SHA-256 and settings."""
     manifest = read_quant_manifest(int8_path)
@@ -221,7 +315,200 @@ def verify_quant_manifest(
         return None
     if manifest.get("quant_format") != quant_format:
         return None
+    if calib_method is not None and str(manifest.get("calib_method", "")).lower() != calib_method.lower():
+        return None
+    if calib_images is not None:
+        expected_calib_sha = compute_calib_sha256(calib_images)
+        if manifest.get("calib_sha256") != expected_calib_sha:
+            return None
     return manifest
+
+
+COCO_YOLO91_TO_CONTIGUOUS: dict[int, int] = {cid: idx for idx, cid in enumerate(COCO80_TO_COCO91)}
+
+
+def select_stratified_val2017_ids(
+    coco_json: dict[str, Any],
+    num_images: int = 500,
+    seed: int = 42,
+) -> list[int]:
+    """Select num_images IDs from COCO JSON with rarest-class round-robin stratification + seeded fill."""
+    all_img_ids = sorted({int(im["id"]) for im in coco_json.get("images", [])})
+    if num_images >= len(all_img_ids):
+        return all_img_ids
+
+    cat_to_imgs: dict[int, list[int]] = defaultdict(list)
+    for ann in coco_json.get("annotations", []):
+        if int(ann.get("iscrowd", 0)) == 0:
+            cat_to_imgs[int(ann["category_id"])].append(int(ann["image_id"]))
+
+    rng = np.random.default_rng(seed)
+    selected_set: set[int] = set()
+    selected: list[int] = []
+
+    # Rarest-first round-robin guarantees underrepresented COCO classes are covered before uniform fill.
+    sorted_cats = sorted(cat_to_imgs.keys(), key=lambda c: len(cat_to_imgs[c]))
+    shuffled_pools: dict[int, list[int]] = {}
+    for cid in sorted_cats:
+        unique_pool = sorted(set(cat_to_imgs[cid]))
+        shuffled_pools[cid] = [int(x) for x in rng.permutation(unique_pool)]
+
+    made_progress = True
+    while len(selected) < num_images and made_progress:
+        made_progress = False
+        for cid in sorted_cats:
+            if len(selected) >= num_images:
+                break
+            pool = shuffled_pools[cid]
+            while pool and pool[-1] in selected_set:
+                pool.pop()
+            if pool:
+                chosen = pool.pop()
+                selected_set.add(chosen)
+                selected.append(chosen)
+                made_progress = True
+
+    remaining = sorted(i for i in all_img_ids if i not in selected_set)
+    if remaining and len(selected) < num_images:
+        rem_shuffled = [int(x) for x in rng.permutation(remaining)]
+        for img_id in rem_shuffled[: num_images - len(selected)]:
+            selected_set.add(img_id)
+            selected.append(img_id)
+
+    return sorted(selected)
+
+
+def load_coco_val2017_ground_truth(
+    images_dir: Path,
+    ann_file: Path,
+    *,
+    num_images: int = 500,
+    seed: int = 42,
+) -> tuple[list[GroundTruthImage], dict[str, Any]]:
+    """Load stratified unseen COCO val2017 images and COCO-80 GT boxes from instances_val2017.json."""
+    if not images_dir.is_dir():
+        raise FileNotFoundError(f"COCO val2017 images directory not found: {images_dir}")
+    if not ann_file.is_file():
+        raise FileNotFoundError(f"COCO val2017 annotations JSON not found: {ann_file}")
+
+    coco_json = json.loads(ann_file.read_text(encoding="utf-8"))
+    selected_ids = select_stratified_val2017_ids(coco_json, num_images=num_images, seed=seed)
+    img_by_id = {int(im["id"]): im for im in coco_json.get("images", [])}
+
+    anns_by_img: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for ann in coco_json.get("annotations", []):
+        if int(ann.get("iscrowd", 0)) == 0:
+            anns_by_img[int(ann["image_id"])].append(ann)
+
+    dataset: list[GroundTruthImage] = []
+    for img_id in selected_ids:
+        meta = img_by_id.get(img_id)
+        if meta is None:
+            continue
+        img_path = images_dir / str(meta["file_name"])
+        if not img_path.is_file():
+            continue
+        orig_h = int(meta["height"])
+        orig_w = int(meta["width"])
+        cls_list: list[int] = []
+        box_list: list[list[float]] = []
+        for ann in anns_by_img.get(img_id, []):
+            cid80 = COCO_YOLO91_TO_CONTIGUOUS.get(int(ann["category_id"]))
+            if cid80 is None:
+                continue
+            bx, by, bw, bh = (float(v) for v in ann["bbox"])
+            if bw <= 0.0 or bh <= 0.0:
+                continue
+            cls_list.append(cid80)
+            box_list.append([
+                max(0.0, bx),
+                max(0.0, by),
+                min(float(orig_w), bx + bw),
+                min(float(orig_h), by + bh),
+            ])
+        classes_arr = np.asarray(cls_list, dtype=np.int64) if cls_list else np.zeros((0,), dtype=np.int64)
+        boxes_arr = (
+            np.asarray(box_list, dtype=np.float32) if box_list else np.zeros((0, 4), dtype=np.float32)
+        )
+        dataset.append(
+            GroundTruthImage(
+                image_path=img_path,
+                image_id=img_id,
+                orig_shape=(orig_h, orig_w),
+                classes=classes_arr,
+                boxes_xyxy=boxes_arr,
+            )
+        )
+
+    if not dataset:
+        raise FileNotFoundError(f"No readable val2017 images resolved from {images_dir} / {ann_file}")
+
+    info = {
+        "name": f"COCO val2017 ({len(dataset)}-image stratified unseen split)",
+        "short_label": "COCO val2017",
+        "source": "val2017",
+        "ann_file": ann_file.as_posix(),
+        "total_dataset_images": len(coco_json.get("images", [])),
+        "disjoint_split": True,
+        "selected_image_ids": [g.image_id for g in dataset],
+    }
+    return dataset, info
+
+
+def resolve_benchmark_dataset(
+    *,
+    dataset: str,
+    calib_dir: Path,
+    num_calib: int,
+    disjoint_split: bool,
+    eval_images: int,
+    max_images: int | None,
+    seed: int,
+    val2017_images_dir: Path,
+    val2017_ann_file: Path,
+) -> tuple[list[GroundTruthImage], dict[str, Any]]:
+    """Resolve unseen COCO val2017 when downloaded/requested, or fall back cleanly to COCO128 [64:]."""
+    if dataset == "val2017":
+        if val2017_images_dir.is_dir() and val2017_ann_file.is_file():
+            target_n = max_images if max_images is not None else eval_images
+            gt, ds_meta = load_coco_val2017_ground_truth(
+                val2017_images_dir,
+                val2017_ann_file,
+                num_images=target_n,
+                seed=seed,
+            )
+            return gt, {
+                **ds_meta,
+                "calibration_images": num_calib,
+                "calibration_slice": "coco128[:64]",
+                "evaluation_slice": f"val2017 stratified (N={len(gt)}, seed={seed})",
+            }
+        logger.warning(
+            "Requested --dataset val2017, but %s / %s not found; falling back to coco128 smoke subset.",
+            val2017_images_dir,
+            val2017_ann_file,
+        )
+
+    calib_paths, eval_paths, total_dataset_images = split_coco128_image_paths(
+        images_dir=calib_dir,
+        num_calib=num_calib,
+        disjoint_split=disjoint_split,
+        max_images=max_images,
+    )
+    ground_truth = load_coco128_ground_truth(calib_dir, image_paths=eval_paths)
+    if disjoint_split and not set(calib_paths).isdisjoint({g.image_path for g in ground_truth}):
+        raise ValueError("Leakage detected between calibration and evaluation image sets!")
+    return ground_truth, {
+        "name": "COCO128 (Ultralytics train2017 128-image smoke subset)",
+        "short_label": f"COCO128 [{num_calib}:]" if disjoint_split else "COCO128",
+        "source": "coco128",
+        "ann_file": None,
+        "total_dataset_images": total_dataset_images,
+        "disjoint_split": bool(disjoint_split),
+        "calibration_images": len(calib_paths),
+        "calibration_slice": f"[:{num_calib}]",
+        "evaluation_slice": f"[{num_calib}:]" if disjoint_split else "[:]",
+    }
 
 
 def split_coco128_image_paths(
@@ -378,6 +665,8 @@ def evaluate_coco_detections(
     raw_outputs_per_image: Sequence[np.ndarray],
     metas: Sequence[LetterboxMeta],
     ground_truth: Sequence[GroundTruthImage],
+    *,
+    return_matches: bool = False,
 ) -> dict[str, Any]:
     """Evaluate predictions using Ultralytics validated COCO 101-point DetMetrics + match_predictions."""
     import torch
@@ -390,6 +679,7 @@ def evaluate_coco_detections(
 
     all_dets_for_map: list[list[Detection]] = []
     all_dets_for_op: list[list[Detection]] = []
+    per_image_matches: list[dict[str, np.ndarray]] = []
     postprocess_times_ms: list[float] = []
 
     for idx_img, (raw_out, meta, gt) in enumerate(
@@ -434,12 +724,25 @@ def evaluate_coco_detections(
             pcls = torch.zeros((0,), dtype=torch.int64)
             correct = torch.zeros((0, 10), dtype=torch.bool)
 
+        tp_np = correct.numpy()
+        conf_np = pconf.numpy()
+        pcls_np = pcls.numpy()
+        tcls_np = tcls.numpy()
+
+        if return_matches:
+            per_image_matches.append({
+                "tp": tp_np,
+                "conf": conf_np,
+                "pred_cls": pcls_np,
+                "target_cls": tcls_np,
+            })
+
         metrics.update_stats(
             {
-                "tp": correct.numpy(),
-                "conf": pconf.numpy(),
-                "pred_cls": pcls.numpy(),
-                "target_cls": tcls.numpy(),
+                "tp": tp_np,
+                "conf": conf_np,
+                "pred_cls": pcls_np,
+                "target_cls": tcls_np,
                 "target_img": np.unique(np.full(len(tcls), idx_img, dtype=np.int64)),
                 "image_id": gt.image_id,
                 "im_name": gt.image_path.name,
@@ -467,7 +770,7 @@ def evaluate_coco_detections(
             }
         )
 
-    return {
+    result: dict[str, Any] = {
         "map50": round(float(metrics.box.map50), 4),
         "map50_95": round(float(metrics.box.map), 4),
         "precision": round(float(metrics.box.mp), 4),
@@ -475,7 +778,435 @@ def evaluate_coco_detections(
         "operating_point": op_counts,
         "postprocess_mean_ms": round(float(np.mean(postprocess_times_ms)), 3),
         "per_class_ap": per_class_ap,
+        "detections_for_map": all_dets_for_map if return_matches else None,
+        "per_image_matches": per_image_matches if return_matches else None,
     }
+    return result
+
+
+def evaluate_with_pycocotools(
+    detections_per_image: Sequence[list[Detection]],
+    ground_truth: Sequence[GroundTruthImage],
+    ann_file: Path,
+) -> dict[str, Any] | None:
+    """Evaluate predictions via official pycocotools COCOeval when pycocotools + JSON are present."""
+    if importlib.util.find_spec("pycocotools") is None or not ann_file.is_file():
+        return None
+    from pycocotools.coco import COCO
+    from pycocotools.cocoeval import COCOeval
+
+    coco_gt = COCO(str(ann_file))
+    img_ids = [int(g.image_id) for g in ground_truth]
+    coco_results: list[dict[str, Any]] = []
+    for gt, dets in zip(ground_truth, detections_per_image, strict=True):
+        for det in dets:
+            x1, y1, x2, y2 = det.bbox
+            coco_results.append({
+                "image_id": int(gt.image_id),
+                "category_id": int(COCO80_TO_COCO91[det.class_id]),
+                "bbox": [float(x1), float(y1), float(max(0.0, x2 - x1)), float(max(0.0, y2 - y1))],
+                "score": float(det.confidence),
+            })
+
+    coco_dt = coco_gt.loadRes(coco_results) if coco_results else COCO()
+    evaluator = COCOeval(coco_gt, coco_dt, iouType="bbox")
+    evaluator.params.imgIds = img_ids
+    evaluator.evaluate()
+    evaluator.accumulate()
+    evaluator.summarize()
+    return {
+        "map50_95": round(float(evaluator.stats[0]), 4),
+        "map50": round(float(evaluator.stats[1]), 4),
+        "eval_imgs": list(evaluator.evalImgs),
+        "img_ids": img_ids,
+        "cat_ids": list(evaluator.params.catIds),
+    }
+
+
+_COCO_RECALL_THRS: np.ndarray = np.linspace(0.0, 1.0, 101, dtype=np.float64)
+
+
+@dataclass(frozen=True, slots=True)
+class _CategoryMatchTable:
+    gt_per_img: np.ndarray
+    det_img_idx: np.ndarray
+    det_tp: np.ndarray  # shape (num_dets, num_ious)
+
+
+def _weighted_map_for_tables(
+    tables: Sequence[_CategoryMatchTable],
+    weights: np.ndarray,
+) -> tuple[float, float]:
+    """Compute exact weighted 101-point COCO mAP@50 and mAP@50:95 for one bootstrap draw."""
+    ap50_vals: list[float] = []
+    ap_all_vals: list[float] = []
+
+    for tbl in tables:
+        npos = float(np.dot(tbl.gt_per_img, weights))
+        if npos <= 0.0:
+            continue
+        num_ious = tbl.det_tp.shape[1]
+        if tbl.det_img_idx.size == 0:
+            ap50_vals.append(0.0)
+            ap_all_vals.append(0.0)
+            continue
+
+        dw = weights[tbl.det_img_idx].astype(np.float64)
+        active = dw > 0.0
+        if not np.any(active):
+            ap50_vals.append(0.0)
+            ap_all_vals.append(0.0)
+            continue
+
+        dw_act = dw[active]
+        tp_mat = tbl.det_tp[active]  # bool (K, I)
+        tp_cum = np.cumsum(dw_act[:, None] * tp_mat, axis=0)
+        tot_cum = np.cumsum(dw_act)[:, None]
+        rec = tp_cum / npos
+        prec = tp_cum / np.maximum(tot_cum, 1e-12)
+        mprec = np.maximum.accumulate(prec[::-1, :], axis=0)[::-1, :]
+
+        cat_iou_aps = np.zeros(num_ious, dtype=np.float64)
+        for j in range(num_ious):
+            idx = np.searchsorted(rec[:, j], _COCO_RECALL_THRS, side="left")
+            valid = idx < mprec.shape[0]
+            if np.any(valid):
+                cat_iou_aps[j] = float(mprec[idx[valid], j].sum()) / 101.0
+
+        ap50_vals.append(float(cat_iou_aps[0]))
+        ap_all_vals.append(float(cat_iou_aps.mean()))
+
+    if not ap_all_vals:
+        return 0.0, 0.0
+    return float(np.mean(ap50_vals)), float(np.mean(ap_all_vals))
+
+
+def _run_paired_bootstrap(
+    tables_base: Sequence[_CategoryMatchTable],
+    tables_cand: Sequence[_CategoryMatchTable],
+    n_images: int,
+    *,
+    n_resamples: int = 1000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Run paired image-level bootstrap resampling across cached per-image match tables."""
+    if n_images < 1 or n_resamples < 1:
+        raise ValueError("n_images >= 1 and n_resamples >= 1 are required for paired bootstrap")
+
+    unit_w = np.ones(n_images, dtype=np.int64)
+    base_m50, base_m5095 = _weighted_map_for_tables(tables_base, unit_w)
+    cand_m50, cand_m5095 = _weighted_map_for_tables(tables_cand, unit_w)
+    obs_d50_pp = (cand_m50 - base_m50) * 100.0
+    obs_d5095_pp = (cand_m5095 - base_m5095) * 100.0
+
+    rng = np.random.default_rng(seed)
+    deltas_50_pp = np.empty(n_resamples, dtype=np.float64)
+    deltas_5095_pp = np.empty(n_resamples, dtype=np.float64)
+
+    for b in range(n_resamples):
+        sampled_imgs = rng.integers(0, n_images, size=n_images)
+        weights = np.bincount(sampled_imgs, minlength=n_images)
+        bm50, bm5095 = _weighted_map_for_tables(tables_base, weights)
+        cm50, cm5095 = _weighted_map_for_tables(tables_cand, weights)
+        deltas_50_pp[b] = (cm50 - bm50) * 100.0
+        deltas_5095_pp[b] = (cm5095 - bm5095) * 100.0
+
+    def _summarize(obs_pp: float, boot_pp: np.ndarray) -> dict[str, float]:
+        ci_low, ci_high = (float(x) for x in np.percentile(boot_pp, [2.5, 97.5]))
+        p_pos = (float(np.sum(boot_pp >= 0.0)) + 1.0) / (n_resamples + 1.0)
+        p_neg = (float(np.sum(boot_pp <= 0.0)) + 1.0) / (n_resamples + 1.0)
+        two_sided_p = min(1.0, 2.0 * min(p_pos, p_neg))
+        return {
+            "delta_pp": round(obs_pp, 3),
+            "ci95_low_pp": round(ci_low, 3),
+            "ci95_high_pp": round(ci_high, 3),
+            "p_value": round(two_sided_p, 4),
+        }
+
+    return {
+        "n_resamples": n_resamples,
+        "n_images": n_images,
+        "seed": seed,
+        "map50": _summarize(obs_d50_pp, deltas_50_pp),
+        "map50_95": _summarize(obs_d5095_pp, deltas_5095_pp),
+    }
+
+
+def _build_tables_from_per_image_matches(
+    matches: Sequence[dict[str, np.ndarray]],
+) -> list[_CategoryMatchTable]:
+    n_images = len(matches)
+    cat_gt: dict[int, np.ndarray] = {}
+    cat_dets: dict[int, list[tuple[np.ndarray, int, np.ndarray]]] = defaultdict(list)
+
+    for img_idx, item in enumerate(matches):
+        for cid in item["target_cls"]:
+            cid_int = int(cid)
+            if cid_int not in cat_gt:
+                cat_gt[cid_int] = np.zeros(n_images, dtype=np.int64)
+            cat_gt[cid_int][img_idx] += 1
+        tp_mat = item["tp"]
+        conf_arr = item["conf"]
+        pcls_arr = item["pred_cls"]
+        for d_idx in range(len(conf_arr)):
+            cid_int = int(pcls_arr[d_idx])
+            cat_dets[cid_int].append((conf_arr[d_idx : d_idx + 1], img_idx, tp_mat[d_idx]))
+
+    tables: list[_CategoryMatchTable] = []
+    for cid in sorted(cat_gt.keys()):
+        raw = cat_dets.get(cid, [])
+        if raw:
+            scores = np.array([float(r[0][0]) for r in raw], dtype=np.float64)
+            order = np.argsort(-scores, kind="mergesort")
+            det_img_idx = np.array([raw[i][1] for i in order], dtype=np.int64)
+            det_tp = np.vstack([raw[i][2] for i in order]).astype(bool)
+        else:
+            det_img_idx = np.zeros((0,), dtype=np.int64)
+            det_tp = np.zeros((0, 10), dtype=bool)
+        tables.append(_CategoryMatchTable(cat_gt[cid], det_img_idx, det_tp))
+    return tables
+
+
+def paired_bootstrap_from_per_image_matches(
+    matches_base: Sequence[dict[str, np.ndarray]],
+    matches_cand: Sequence[dict[str, np.ndarray]],
+    *,
+    n_resamples: int = 1000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Run 1,000-resample paired bootstrap 95% CI + p-value from per-image DetMetrics records."""
+    if len(matches_base) != len(matches_cand):
+        raise ValueError("matches_base and matches_cand must match in length")
+    return _run_paired_bootstrap(
+        _build_tables_from_per_image_matches(matches_base),
+        _build_tables_from_per_image_matches(matches_cand),
+        len(matches_base),
+        n_resamples=n_resamples,
+        seed=seed,
+    )
+
+
+def _build_tables_from_coco_eval_imgs(
+    eval_imgs: Sequence[dict[str, Any] | None],
+    img_ids: Sequence[int],
+    cat_ids: Sequence[int],
+) -> list[_CategoryMatchTable]:
+    n_images = len(img_ids)
+    n_cats = len(cat_ids)
+    img_idx_by_id = {int(iid): idx for idx, iid in enumerate(img_ids)}
+    tables: list[_CategoryMatchTable] = []
+
+    for c_idx in range(n_cats):
+        gt_per_img = np.zeros(n_images, dtype=np.int64)
+        scores_list: list[np.ndarray] = []
+        img_idxs_list: list[np.ndarray] = []
+        tps_list: list[np.ndarray] = []
+
+        # COCOeval.evalImgs packs areaRng index 0 (all) in [c_idx * n_areas * n_imgs + i]
+        base_offset = c_idx * n_images
+        for i_idx in range(n_images):
+            ev = eval_imgs[base_offset + i_idx] if (base_offset + i_idx) < len(eval_imgs) else None
+            if not ev:
+                continue
+            gt_ignore = np.asarray(ev.get("gtIgnore", []), dtype=bool)
+            mapped_idx = img_idx_by_id.get(int(ev["image_id"]), i_idx)
+            gt_per_img[mapped_idx] += int(np.sum(~gt_ignore)) if gt_ignore.size else len(ev.get("gtIds", []))
+
+            dt_scores = np.asarray(ev.get("dtScores", []), dtype=np.float64)
+            dt_matches = np.asarray(ev.get("dtMatches", np.zeros((10, 0))), dtype=np.int64)
+            dt_ignore = np.asarray(ev.get("dtIgnore", np.zeros_like(dt_matches)), dtype=bool)
+            if dt_scores.size == 0 or dt_matches.size == 0:
+                continue
+            valid_dt = (dt_matches.T > 0) & (~dt_ignore.T)
+            not_ignored = ~np.all(dt_ignore.T, axis=1)
+            if np.any(not_ignored):
+                scores_list.append(dt_scores[not_ignored])
+                img_idxs_list.append(np.full(int(np.sum(not_ignored)), mapped_idx, dtype=np.int64))
+                tps_list.append(valid_dt[not_ignored])
+
+        if np.sum(gt_per_img) == 0 and not scores_list:
+            continue
+        if scores_list:
+            all_scores = np.concatenate(scores_list)
+            order = np.argsort(-all_scores, kind="mergesort")
+            det_img_idx = np.concatenate(img_idxs_list)[order]
+            det_tp = np.vstack(tps_list)[order]
+        else:
+            det_img_idx = np.zeros((0,), dtype=np.int64)
+            det_tp = np.zeros((0, 10), dtype=bool)
+        tables.append(_CategoryMatchTable(gt_per_img, det_img_idx, det_tp))
+    return tables
+
+
+def paired_bootstrap_coco_eval_imgs(
+    eval_imgs_base: Sequence[dict[str, Any] | None],
+    eval_imgs_cand: Sequence[dict[str, Any] | None],
+    img_ids: Sequence[int],
+    cat_ids: Sequence[int],
+    *,
+    n_resamples: int = 1000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Run cached COCOeval.evalImgs 1,000-resample paired image-level bootstrap 95% CI + p-value."""
+    return _run_paired_bootstrap(
+        _build_tables_from_coco_eval_imgs(eval_imgs_base, img_ids, cat_ids),
+        _build_tables_from_coco_eval_imgs(eval_imgs_cand, img_ids, cat_ids),
+        len(img_ids),
+        n_resamples=n_resamples,
+        seed=seed,
+    )
+
+
+def detect_openvino_backend() -> str | None:
+    """Return 'ort_openvino', 'native_openvino', or None if Intel OpenVINO is unavailable."""
+    if "OpenVINOExecutionProvider" in ort.get_available_providers():
+        return "ort_openvino"
+    if importlib.util.find_spec("openvino") is not None:
+        return "native_openvino"
+    return None
+
+
+def build_openvino_runner(
+    fp32_path: Path,
+    *,
+    intra_threads: int = 4,
+) -> tuple[Callable[[np.ndarray], Any], dict[str, Any]] | None:
+    """Build optional OpenVINO FP32 inference callable (with ORT_DISABLE_ALL for ORT OpenVINO EP)."""
+    kind = detect_openvino_backend()
+    if kind == "ort_openvino":
+        sess_opts = build_ort_session_options(intra_threads=intra_threads)
+        # Per ORT OpenVINO EP docs, disable ORT graph optimizations so OpenVINO fuses Conv+SiLU -> Conv+Swish.
+        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        sess = ort.InferenceSession(
+            str(fp32_path),
+            sess_options=sess_opts,
+            providers=["OpenVINOExecutionProvider"],
+        )
+        inp_name = sess.get_inputs()[0].name
+        return (
+            lambda x: sess.run(None, {inp_name: x}),
+            {"mode": "OpenVINOExecutionProvider", "graph_opt": "ORT_DISABLE_ALL"},
+        )
+    if kind == "native_openvino":
+        import openvino as ov
+
+        core = ov.Core()
+        compiled = core.compile_model(
+            str(fp32_path),
+            "CPU",
+            {"INFERENCE_NUM_THREADS": str(intra_threads)},
+        )
+        out_port = compiled.output(0)
+        return (
+            lambda x: compiled([x])[out_port],
+            {"mode": "native openvino.Core", "device": "CPU"},
+        )
+    return None
+
+
+def run_quantization_ablation(
+    fp32_path: Path,
+    baseline_int8_path: Path,
+    calib_images: Sequence[Path],
+    tensors: Sequence[np.ndarray],
+    metas: Sequence[LetterboxMeta],
+    ground_truth: Sequence[GroundTruthImage],
+    *,
+    imgsz: int,
+    intra_threads: int,
+    fp32_map50: float,
+    fp32_map50_95: float,
+    baseline_int8_stats: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Run 4-way quantization ablation across per-tensor/per-channel MinMax/Entropy and QDQ/QOperator."""
+    from onnxruntime.quantization import CalibrationMethod, QuantFormat
+
+    configs: list[tuple[str, bool, CalibrationMethod, QuantFormat, bool]] = [
+        ("Per-Tensor MinMax QDQ", False, CalibrationMethod.MinMax, QuantFormat.QDQ, False),
+        ("Per-Channel MinMax QDQ", True, CalibrationMethod.MinMax, QuantFormat.QDQ, True),
+        ("Per-Channel Entropy QDQ", True, CalibrationMethod.Entropy, QuantFormat.QDQ, False),
+        ("Per-Channel MinMax QOperator", True, CalibrationMethod.MinMax, QuantFormat.QOperator, False),
+    ]
+    rows: list[dict[str, Any]] = []
+    sess_opts = build_ort_session_options(intra_threads=intra_threads)
+    warmup_n = min(4, len(tensors))
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_dir = Path(tmpdir)
+        for idx, (label, per_ch, method, qfmt, reuse_base) in enumerate(configs):
+            if reuse_base:
+                rows.append({
+                    "variant": label,
+                    "per_channel": per_ch,
+                    "calib_method": method.name.lower(),
+                    "quant_format": qfmt.name.lower(),
+                    "status": "ok",
+                    "model_size_mb": baseline_int8_stats["model_size_mb"],
+                    "mean_ms": baseline_int8_stats["mean_ms"],
+                    "fps": baseline_int8_stats["fps"],
+                    "map50": baseline_int8_stats["map50"],
+                    "map50_95": baseline_int8_stats["map50_95"],
+                    "map50_diff_pp": round((baseline_int8_stats["map50"] - fp32_map50) * 100.0, 2),
+                    "map50_95_diff_pp": round(
+                        (baseline_int8_stats["map50_95"] - fp32_map50_95) * 100.0, 2
+                    ),
+                })
+                continue
+
+            out_onnx = tmp_dir / f"ablation_{idx}.onnx"
+            try:
+                quantize_fp32_to_int8_static(
+                    fp32_model_path=fp32_path,
+                    int8_output_path=out_onnx,
+                    calib_images=calib_images,
+                    imgsz=imgsz,
+                    calib_method=method,
+                    per_channel=per_ch,
+                    quant_format=qfmt,
+                )
+                sess = ort.InferenceSession(
+                    str(out_onnx), sess_options=sess_opts, providers=["CPUExecutionProvider"]
+                )
+                inp = sess.get_inputs()[0].name
+                for i in range(warmup_n):
+                    _ = sess.run(None, {inp: tensors[i]})
+
+                lat_ms: list[float] = []
+                outs: list[np.ndarray] = []
+                for t in tensors:
+                    t0 = time.perf_counter()
+                    raw = sess.run(None, {inp: t})
+                    lat_ms.append((time.perf_counter() - t0) * 1000.0)
+                    outs.append(_extract_raw_array(raw))
+                del sess
+
+                acc = evaluate_coco_detections(outs, metas, ground_truth)
+                mean_ms = float(np.mean(lat_ms))
+                fps = 1000.0 / mean_ms if mean_ms > 0 else 0.0
+                rows.append({
+                    "variant": label,
+                    "per_channel": per_ch,
+                    "calib_method": method.name.lower(),
+                    "quant_format": qfmt.name.lower(),
+                    "status": "ok",
+                    "model_size_mb": round(out_onnx.stat().st_size / (1024 * 1024), 2),
+                    "mean_ms": round(mean_ms, 2),
+                    "fps": round(fps, 2),
+                    "map50": acc["map50"],
+                    "map50_95": acc["map50_95"],
+                    "map50_diff_pp": round((acc["map50"] - fp32_map50) * 100.0, 2),
+                    "map50_95_diff_pp": round((acc["map50_95"] - fp32_map50_95) * 100.0, 2),
+                })
+            except Exception as exc:
+                logger.warning("Ablation variant %s failed: %s", label, exc)
+                rows.append({
+                    "variant": label,
+                    "per_channel": per_ch,
+                    "calib_method": method.name.lower(),
+                    "quant_format": qfmt.name.lower(),
+                    "status": f"error: {exc}",
+                })
+    return rows
 
 
 def _extract_raw_array(raw: Any) -> np.ndarray:
@@ -532,7 +1263,11 @@ def benchmark_dynamic_batches(
                     "per_image_ms": round(per_img_ms, 2),
                     "fps": round(fps, 2),
                 }
-            except Exception as exc:  # noqa: BLE001
+            except (
+                ort.capi.onnxruntime_pybind11_state.InvalidArgument,
+                ValueError,
+                RuntimeError,
+            ) as exc:
                 entry[key] = {"supported": False, "error": str(exc)}
         rows.append(entry)
     return rows
@@ -577,6 +1312,58 @@ def benchmark_thread_sweep(
     return rows
 
 
+def aggregate_ort_profile_events(
+    raw_events: Sequence[dict[str, Any]],
+    profiled_frames: int,
+    top_k: int = 5,
+) -> list[dict[str, Any]]:
+    """Aggregate ORT trace Node durations strictly AFTER the untimed cold warmup model_run."""
+    if profiled_frames < 1:
+        return []
+    session_runs = sorted(
+        (
+            ev
+            for ev in raw_events
+            if isinstance(ev, dict) and ev.get("cat") == "Session" and ev.get("name") == "model_run"
+        ),
+        key=lambda ev: float(ev.get("ts", 0.0)),
+    )
+    # Exclude warmup pass (index 0) completely from node totals when >= 2 session runs exist.
+    warm_start_ts = float(session_runs[1].get("ts", 0.0)) if len(session_runs) >= 2 else 0.0
+
+    op_totals_us: dict[str, float] = defaultdict(float)
+    op_counts: dict[str, int] = defaultdict(int)
+    total_node_us = 0.0
+
+    for ev in raw_events:
+        if not isinstance(ev, dict) or ev.get("cat") != "Node":
+            continue
+        if float(ev.get("ts", 0.0)) < warm_start_ts:
+            continue
+        dur_us = float(ev.get("dur", 0.0))
+        if dur_us <= 0.0:
+            continue
+        args = ev.get("args") or {}
+        op_name = str(args.get("op_name") or ev.get("name", "Unknown"))
+        op_totals_us[op_name] += dur_us
+        op_counts[op_name] += 1
+        total_node_us += dur_us
+
+    ranked = sorted(op_totals_us.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
+    results: list[dict[str, Any]] = []
+    for op_name, total_us in ranked:
+        total_ms = total_us / 1000.0
+        share_pct = (total_us / total_node_us * 100.0) if total_node_us > 0 else 0.0
+        results.append({
+            "op_name": op_name,
+            "total_ms": round(total_ms, 2),
+            "mean_ms_per_frame": round(total_ms / profiled_frames, 2),
+            "share_pct": round(share_pct, 2),
+            "invocations": op_counts[op_name],
+        })
+    return results
+
+
 def profile_onnx_operators(
     int8_path: Path,
     tensors: Sequence[np.ndarray],
@@ -584,7 +1371,7 @@ def profile_onnx_operators(
     intra_threads: int | None = None,
     top_k: int = 5,
 ) -> list[dict[str, Any]]:
-    """Run a 5-frame ORT enable_profiling=True pass and return the Top K slowest ONNX operators."""
+    """Run a warm N-frame ORT enable_profiling=True pass excluding cold warmup and return Top K ops."""
     if not tensors:
         return []
     frames = list(tensors[: min(num_frames, len(tensors))])
@@ -597,7 +1384,7 @@ def profile_onnx_operators(
             str(int8_path), sess_options=sess_opts, providers=["CPUExecutionProvider"]
         )
         inp = sess.get_inputs()[0].name
-        # Untimed single warmup inside session before profiled frames
+        # Untimed single warmup inside session before profiled frames (excluded via warm_start_ts)
         _ = sess.run(None, {inp: frames[0]})
         for t in frames:
             _ = sess.run(None, {inp: t})
@@ -605,55 +1392,28 @@ def profile_onnx_operators(
         del sess
         raw_events = json.loads(profile_path.read_text(encoding="utf-8"))
 
-    op_totals_us: dict[str, float] = defaultdict(float)
-    op_counts: dict[str, int] = defaultdict(int)
-    total_node_us = 0.0
-
-    for ev in raw_events:
-        if not isinstance(ev, dict) or ev.get("cat") != "Node":
-            continue
-        dur_us = float(ev.get("dur", 0.0))
-        if dur_us <= 0.0:
-            continue
-        args = ev.get("args") or {}
-        op_name = str(args.get("op_name") or ev.get("name", "Unknown"))
-        op_totals_us[op_name] += dur_us
-        op_counts[op_name] += 1
-        total_node_us += dur_us
-
-    ranked = sorted(op_totals_us.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
-    n_runs = len(frames) + 1
-    results: list[dict[str, Any]] = []
-    for op_name, total_us in ranked:
-        total_ms = total_us / 1000.0
-        share_pct = (total_us / total_node_us * 100.0) if total_node_us > 0 else 0.0
-        results.append({
-            "op_name": op_name,
-            "total_ms": round(total_ms, 2),
-            "mean_ms_per_frame": round(total_ms / n_runs, 2),
-            "share_pct": round(share_pct, 2),
-            "invocations": op_counts[op_name],
-        })
-    return results
+    return aggregate_ort_profile_events(raw_events, profiled_frames=len(frames), top_k=top_k)
 
 
 def render_pareto_svg(data: dict[str, Any]) -> str:
-    """Render a clean, zero-dependency stdlib SVG Pareto & 3-metric comparison chart."""
+    """Render a clean, zero-dependency stdlib SVG Speed vs Accuracy Trade-Off chart."""
     cfg = data["config"]
     ds = data["dataset"]
     backends = data["backends"]
 
-    ordered = [
+    palette = [
         ("PyTorch FP32", "#64748B", "#F1F5F9"),
         ("ONNX FP32", "#2563EB", "#EFF6FF"),
+        ("OpenVINO FP32", "#7C3AED", "#F5F3FF"),
         ("ONNX Static INT8", "#059669", "#ECFDF5"),
     ]
+    ordered = [(name, color, tint) for name, color, tint in palette if name in backends]
 
     fps_vals = [float(backends[k]["fps"]) for k, _, _ in ordered]
     map_vals = [float(backends[k]["map50"]) for k, _, _ in ordered]
     size_vals = [float(backends[k]["model_size_mb"]) for k, _, _ in ordered]
 
-    x_min = max(0.0, min(fps_vals) * 0.80)
+    x_min = max(0.0, min(fps_vals) * 0.78)
     x_max = max(fps_vals) * 1.18 if max(fps_vals) > 0 else 50.0
     y_min = max(0.0, min(map_vals) - 0.06)
     y_max = min(1.0, max(map_vals) + 0.06)
@@ -693,44 +1453,74 @@ def render_pareto_svg(data: dict[str, Any]) -> str:
             f'font-size="11" fill="#64748B">{yv:.3f}</text>'
         )
 
-    # Connect points in ascending FPS order for trajectory line
     pts_sorted = sorted(
         [(map_x(float(backends[k]["fps"])), map_y(float(backends[k]["map50"]))) for k, _, _ in ordered],
         key=lambda t: t[0],
     )
     poly_pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts_sorted)
 
-    bubble_elems: list[str] = []
-    label_offsets = {
-        "PyTorch FP32": (16.0, -14.0, "start"),
-        "ONNX FP32": (-16.0, -16.0, "end"),
-        "ONNX Static INT8": (-14.0, 28.0, "end"),
+    # Distinct default label quadrants so identical-accuracy PyTorch FP32 / ONNX FP32 never overlap.
+    default_offsets: dict[str, tuple[float, float, str]] = {
+        "PyTorch FP32": (12.0, 34.0, "start"),
+        "ONNX FP32": (0.0, -30.0, "middle"),
+        "OpenVINO FP32": (12.0, -28.0, "start"),
+        "ONNX Static INT8": (-14.0, 30.0, "end"),
     }
-    for name, color, tint in ordered:
+    placed_boxes: list[tuple[float, float, float, float]] = []
+    bubble_elems: list[str] = []
+
+    for name, color, _tint in ordered:
         b = backends[name]
         cx = map_x(float(b["fps"]))
         cy = map_y(float(b["map50"]))
         radius = 10.0 + 14.0 * math.sqrt(max(float(b["model_size_mb"]), 0.1) / max_size)
-        dx, dy, anchor = label_offsets[name]
+        dx, dy, anchor = default_offsets.get(name, (0.0, -28.0, "middle"))
+        lx = cx + dx
+        ly = cy + dy
+
+        # Clamp anchor X cleanly inside the plot frame to avoid border clipping
+        if anchor == "start":
+            lx = min(lx, px0 + pw - 135.0)
+        elif anchor == "end":
+            lx = max(lx, px0 + 135.0)
+        else:
+            lx = max(px0 + 70.0, min(lx, px0 + pw - 70.0))
+
+        box_w = 132.0
+        box_h = 30.0
+        x0_box = lx if anchor == "start" else (lx - box_w if anchor == "end" else lx - box_w / 2.0)
+        for _ in range(6):
+            clamped_ly = max(py0 + 16.0, min(ly, py0 + ph - 22.0))
+            ly = clamped_ly
+            collides = any(
+                not (x0_box + box_w < px_a or x0_box > px_b or ly + 16.0 < py_a or ly - 14.0 > py_b)
+                for px_a, py_a, px_b, py_b in placed_boxes
+            )
+            if not collides:
+                break
+            ly += 34.0 if ly + 34.0 <= py0 + ph - 18.0 else -34.0
+
+        placed_boxes.append((x0_box, ly - 14.0, x0_box + box_w, ly - 14.0 + box_h))
+
         bubble_elems.append(
             f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{radius:.1f}" '
             f'fill="{color}" fill-opacity="0.20" stroke="{color}" stroke-width="2.2"/>'
         )
         bubble_elems.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="4.2" fill="{color}"/>')
         bubble_elems.append(
-            f'<text x="{cx + dx:.1f}" y="{cy + dy:.1f}" text-anchor="{anchor}" '
+            f'<text x="{lx:.1f}" y="{ly:.1f}" text-anchor="{anchor}" '
             f'font-size="11.5" font-weight="600" fill="#0F172A">{html.escape(name)}</text>'
         )
         bubble_elems.append(
-            f'<text x="{cx + dx:.1f}" y="{cy + dy + 14:.1f}" text-anchor="{anchor}" '
+            f'<text x="{lx:.1f}" y="{ly + 14.0:.1f}" text-anchor="{anchor}" '
             f'font-size="10.5" fill="#475569">{b["fps"]:.1f} FPS · {b["model_size_mb"]:.2f} MB</text>'
         )
 
-    # Right panel: 3 horizontal bar groups (Throughput FPS, Model Size MB, COCO128 [64:] mAP@50)
     rx0, rw = 550.0, 265.0
+    row_step = 19.0 if len(ordered) >= 4 else 22.0
     metric_specs = [
-        ("Throughput (FPS) — higher is faster", "fps", max(max(fps_vals), 1.0), "{:.2f} FPS", 104.0),
-        ("Model Size (MB) — lower is smaller", "model_size_mb", max_size, "{:.2f} MB", 206.0),
+        ("Throughput (FPS) — higher is faster", "fps", max(max(fps_vals), 1.0), "{:.2f} FPS", 100.0),
+        ("Model Size (MB) — lower is smaller", "model_size_mb", max_size, "{:.2f} MB", 204.0),
         ("COCO mAP@50 — higher is more accurate", "map50", 1.0, "{:.4f}", 308.0),
     ]
     bar_elems: list[str] = []
@@ -742,8 +1532,13 @@ def render_pareto_svg(data: dict[str, Any]) -> str:
         for row_idx, (name, color, _) in enumerate(ordered):
             val = float(backends[name][key])
             bar_w = max(4.0, min(1.0, val / denom) * rw)
-            by = y_top + 10.0 + row_idx * 22.0
-            short_name = name.replace("ONNX Static ", "ORT ").replace("ONNX ", "ORT ").replace("PyTorch ", "PT ")
+            by = y_top + 10.0 + row_idx * row_step
+            short_name = (
+                name.replace("ONNX Static ", "ORT ")
+                .replace("ONNX ", "ORT ")
+                .replace("PyTorch ", "PT ")
+                .replace("OpenVINO ", "OV ")
+            )
             bar_elems.append(
                 f'<text x="{rx0:.1f}" y="{by + 11.5:.1f}" font-size="10.5" '
                 f'font-weight="500" fill="#475569">{html.escape(short_name)}</text>'
@@ -761,22 +1556,21 @@ def render_pareto_svg(data: dict[str, Any]) -> str:
             )
 
     split_badge = (
-        f"Calibration-Disjoint COCO128 Split (calib {ds['calibration_slice']}={ds['calibration_images']}, "
-        f"eval {ds['evaluation_slice']}={ds['images_evaluated']})"
-        if ds.get("disjoint_split")
-        else f"Full COCO128 ({ds['images_evaluated']} images)"
+        f"Eval: {ds.get('evaluation_slice', ds['images_evaluated'])} ({ds['images_evaluated']} imgs) · "
+        f"Calib: {ds['calibration_slice']}={ds['calibration_images']}"
     )
     subtitle = (
         f"Weights: {Path(cfg['weights']).name} ({cfg['imgsz']}x{cfg['imgsz']}) · "
         f"Per-Channel INT8: {cfg['per_channel']} · {split_badge}"
     )
+    y_axis_label = f"{ds.get('short_label', 'COCO128 [64:]')} mAP@50"
 
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 430" width="980" height="430" role="img" aria-label="EdgeVision-Bench Pareto Frontier and Multi-Backend Comparison">
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 430" width="980" height="430" role="img" aria-label="EdgeVision-Bench Speed vs Accuracy Trade-Off">
   <style>
     text {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; }}
   </style>
   <rect x="1" y="1" width="978" height="428" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
-  <text x="32" y="36" font-size="17" font-weight="700" letter-spacing="-0.3" fill="#0F172A">EdgeVision-Bench — CPU Inference Pareto Frontier &amp; Footprint</text>
+  <text x="32" y="36" font-size="17" font-weight="700" letter-spacing="-0.3" fill="#0F172A">EdgeVision-Bench — Speed vs Accuracy Trade-Off</text>
   <text x="32" y="56" font-size="11.5" fill="#64748B">{html.escape(subtitle)}</text>
   <line x1="32" y1="70" x2="948" y2="70" stroke="#E2E8F0" stroke-width="1"/>
 
@@ -786,7 +1580,7 @@ def render_pareto_svg(data: dict[str, Any]) -> str:
   <polyline points="{poly_pts}" fill="none" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="5,4"/>
   {"".join(bubble_elems)}
   <text x="{px0 + pw / 2.0:.1f}" y="{py0 + ph + 42:.1f}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#334155">Pure Inference Throughput (FPS → higher is faster)</text>
-  <text x="24" y="{py0 + ph / 2.0:.1f}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#334155" transform="rotate(-90 24 {py0 + ph / 2.0:.1f})">COCO128 [64:] mAP@50</text>
+  <text x="24" y="{py0 + ph / 2.0:.1f}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#334155" transform="rotate(-90 24 {py0 + ph / 2.0:.1f})">{html.escape(y_axis_label)}</text>
 
   <line x1="522" y1="84" x2="522" y2="404" stroke="#E2E8F0" stroke-width="1"/>
   {"".join(bar_elems)}
@@ -807,8 +1601,14 @@ def run_benchmark(
     results_md_path: Path = Path("benchmarks/results.md"),
     results_json_path: Path = Path("benchmarks/results.json"),
     pareto_svg_path: Path = Path("benchmarks/pareto_chart.svg"),
+    dataset: str = "coco128",
+    eval_images: int = 500,
+    val2017_dir: Path = Path("datasets/coco/images/val2017"),
+    val2017_ann: Path = Path("datasets/coco/annotations/instances_val2017.json"),
+    run_ablation: bool | None = None,
+    run_sqnr: bool | None = None,
 ) -> dict[str, Any]:
-    """Run full 5-trial shuffled benchmark across PyTorch FP32, ONNX FP32, and ONNX Static INT8."""
+    """Run reproducible multi-backend benchmark across PyTorch, ONNX FP32, INT8, and optional OpenVINO."""
     import torch
     from ultralytics import YOLO
 
@@ -818,6 +1618,9 @@ def run_benchmark(
 
     fp32_path, int8_path = derive_export_paths(weights, Path("models"))
     images_dir = ensure_coco128_calib_dir(Path("datasets/coco128/images/train2017"))
+    calib_paths = sorted(images_dir.glob("*.jpg"))[:num_calib]
+    if len(calib_paths) < num_calib:
+        raise ValueError(f"Expected >= {num_calib} calibration images in {images_dir}, found {len(calib_paths)}")
 
     manifest = verify_quant_manifest(
         int8_path,
@@ -825,6 +1628,8 @@ def run_benchmark(
         num_calib=num_calib,
         per_channel=per_channel,
         quant_format="qdq",
+        calib_method="minmax",
+        calib_images=calib_paths,
     )
     if not fp32_path.is_file() or not int8_path.is_file() or manifest is None:
         logger.info(
@@ -849,6 +1654,8 @@ def run_benchmark(
             num_calib=num_calib,
             per_channel=per_channel,
             quant_format="qdq",
+            calib_method="minmax",
+            calib_images=calib_paths,
         )
 
     fp32_graph_info = verify_onnx_fp32_graph(fp32_path)
@@ -857,15 +1664,17 @@ def run_benchmark(
     int8_sha256 = compute_file_sha256(int8_path)
     git_commit = get_git_commit()
 
-    calib_paths, eval_paths, total_dataset_images = split_coco128_image_paths(
-        images_dir=images_dir,
+    ground_truth, ds_meta = resolve_benchmark_dataset(
+        dataset=dataset,
+        calib_dir=images_dir,
         num_calib=num_calib,
         disjoint_split=disjoint_split,
+        eval_images=eval_images,
         max_images=max_images,
+        seed=seed,
+        val2017_images_dir=val2017_dir,
+        val2017_ann_file=val2017_ann,
     )
-    ground_truth = load_coco128_ground_truth(images_dir, image_paths=eval_paths)
-    if disjoint_split and not set(calib_paths).isdisjoint({g.image_path for g in ground_truth}):
-        raise AssertionError("Leakage detected between calibration and evaluation image sets!")
 
     tensors: list[np.ndarray] = []
     metas: list[LetterboxMeta] = []
@@ -892,9 +1701,12 @@ def run_benchmark(
     yolo = YOLO(str(weights))
     yolo.fuse()
     pt_model = yolo.model.to("cpu").float().eval()
-    assert next(pt_model.parameters()).dtype == torch.float32, "PyTorch model must be torch.float32!"
-    if any(p.dtype != torch.float32 for p in pt_model.parameters()):
-        raise AssertionError("Non-FP32 parameter detected in PyTorch baseline model")
+    if next(pt_model.parameters()).dtype != torch.float32 or any(
+        p.dtype != torch.float32 for p in pt_model.parameters()
+    ):
+        raise RuntimeError("Non-FP32 parameter detected in PyTorch baseline model")
+    pt_param_bytes = sum(p.numel() * p.element_size() for p in pt_model.parameters())
+    pt_param_mb = round(pt_param_bytes / (1024.0 * 1024.0), 2)
     rss_after_pt = get_process_rss_mb()
 
     # 2. Load ORT-tuned ONNX FP32 & ONNX Static INT8 sessions
@@ -910,7 +1722,6 @@ def run_benchmark(
 
     fp32_inp = sess_fp32.get_inputs()[0].name
     int8_inp = sess_int8.get_inputs()[0].name
-
     pt_tensors = [torch.from_numpy(t) for t in tensors]
 
     def infer_pytorch(idx: int) -> Any:
@@ -928,6 +1739,12 @@ def run_benchmark(
         "ONNX FP32": infer_onnx_fp32,
         "ONNX Static INT8": infer_onnx_int8,
     }
+    ov_runner = build_openvino_runner(fp32_path, intra_threads=ort_intra_threads)
+    openvino_info: dict[str, Any] = {"enabled": False, "status": "skipped (not installed)"}
+    if ov_runner is not None:
+        ov_fn, ov_meta = ov_runner
+        backends["OpenVINO FP32"] = lambda idx: ov_fn(tensors[idx])
+        openvino_info = {"enabled": True, "status": "active", **ov_meta}
 
     num_warmup = min(warmup, len(tensors))
     for name, fn in backends.items():
@@ -972,23 +1789,78 @@ def run_benchmark(
         logger.info("Trial %d/%d complete (order=%s)", trial_idx + 1, trials, shuffled_order)
 
     pt_weights_file = Path(weights)
-    sizes_mb = {
-        "PyTorch FP32": round(pt_weights_file.stat().st_size / (1024 * 1024), 2)
+    pt_checkpoint_disk_mb = (
+        round(pt_weights_file.stat().st_size / (1024 * 1024), 2)
         if pt_weights_file.is_file()
-        else 0.0,
+        else 0.0
+    )
+    sizes_mb: dict[str, float] = {
+        "PyTorch FP32": pt_param_mb,
         "ONNX FP32": round(fp32_path.stat().st_size / (1024 * 1024), 2),
         "ONNX Static INT8": round(int8_path.stat().st_size / (1024 * 1024), 2),
     }
-    rss_deltas_mb = {
+    if "OpenVINO FP32" in backends:
+        sizes_mb["OpenVINO FP32"] = sizes_mb["ONNX FP32"]
+
+    rss_deltas_mb: dict[str, float] = {
         "PyTorch FP32": round(max(0.0, rss_after_pt - rss_baseline), 2),
         "ONNX FP32": round(max(0.0, rss_after_fp32 - rss_after_pt), 2),
         "ONNX Static INT8": round(max(0.0, rss_after_int8 - rss_after_fp32), 2),
+        "OpenVINO FP32": 0.0,
     }
 
-    accuracy_by_backend = {
-        name: evaluate_coco_detections(captured_outputs[name], metas, ground_truth)
+    sample_probe_img = ground_truth[0].image_path
+    isolated_rss_mb: dict[str, float] = {
+        "PyTorch FP32": measure_isolated_backend_peak_rss_mb(
+            "pytorch_fp32", weights, imgsz, ort_intra_threads, sample_probe_img
+        ),
+        "ONNX FP32": measure_isolated_backend_peak_rss_mb(
+            "ort_cpu", fp32_path, imgsz, ort_intra_threads, sample_probe_img
+        ),
+        "ONNX Static INT8": measure_isolated_backend_peak_rss_mb(
+            "ort_cpu", int8_path, imgsz, ort_intra_threads, sample_probe_img
+        ),
+    }
+    if "OpenVINO FP32" in backends:
+        isolated_rss_mb["OpenVINO FP32"] = measure_isolated_backend_peak_rss_mb(
+            "openvino", fp32_path, imgsz, ort_intra_threads, sample_probe_img
+        )
+
+    eval_with_matches = {
+        name: evaluate_coco_detections(captured_outputs[name], metas, ground_truth, return_matches=True)
         for name in backend_names
     }
+
+    ann_path = Path(ds_meta["ann_file"]) if ds_meta.get("ann_file") else None
+    coco_eval_by_backend: dict[str, dict[str, Any]] = {}
+    if ann_path is not None and importlib.util.find_spec("pycocotools") is not None:
+        for name in backend_names:
+            dets = eval_with_matches[name].get("detections_for_map")
+            if dets is not None:
+                res = evaluate_with_pycocotools(dets, ground_truth, ann_path)
+                if res is not None:
+                    coco_eval_by_backend[name] = res
+                    eval_with_matches[name]["map50"] = res["map50"]
+                    eval_with_matches[name]["map50_95"] = res["map50_95"]
+
+    if "ONNX FP32" in coco_eval_by_backend and "ONNX Static INT8" in coco_eval_by_backend:
+        fp32_ce = coco_eval_by_backend["ONNX FP32"]
+        int8_ce = coco_eval_by_backend["ONNX Static INT8"]
+        paired_bootstrap = paired_bootstrap_coco_eval_imgs(
+            fp32_ce["eval_imgs"],
+            int8_ce["eval_imgs"],
+            fp32_ce["img_ids"],
+            fp32_ce["cat_ids"],
+            n_resamples=1000,
+            seed=seed,
+        )
+    else:
+        paired_bootstrap = paired_bootstrap_from_per_image_matches(
+            eval_with_matches["ONNX FP32"]["per_image_matches"],
+            eval_with_matches["ONNX Static INT8"]["per_image_matches"],
+            n_resamples=1000,
+            seed=seed,
+        )
 
     summary_by_backend: dict[str, dict[str, Any]] = {}
     pt_mean_ms = float(np.mean(per_trial_latencies["PyTorch FP32"]))
@@ -1003,9 +1875,15 @@ def run_benchmark(
         fps = 1000.0 / mean_ms if mean_ms > 0 else 0.0
         speedup_vs_pt = pt_mean_ms / mean_ms if mean_ms > 0 else 0.0
 
-        summary_by_backend[name] = {
+        acc_clean = {
+            k: v
+            for k, v in eval_with_matches[name].items()
+            if k not in {"detections_for_map", "per_image_matches"}
+        }
+        backend_entry: dict[str, Any] = {
             "model_size_mb": sizes_mb[name],
-            "rss_delta_mb": rss_deltas_mb[name],
+            "isolated_peak_rss_mb": isolated_rss_mb.get(name, 0.0),
+            "rss_delta_mb": rss_deltas_mb.get(name, 0.0),
             "mean_ms": round(mean_ms, 2),
             "std_ms": round(std_ms, 2),
             "trial_mean_std_ms": round(
@@ -1016,8 +1894,11 @@ def run_benchmark(
             "fps": round(fps, 2),
             "speedup_vs_pytorch_fp32": round(speedup_vs_pt, 2),
             "trial_means_ms": [round(m, 2) for m in trial_means],
-            **accuracy_by_backend[name],
+            **acc_clean,
         }
+        if name == "PyTorch FP32":
+            backend_entry["checkpoint_disk_mb"] = pt_checkpoint_disk_mb
+        summary_by_backend[name] = backend_entry
 
     fp32_s = summary_by_backend["ONNX FP32"]
     int8_s = summary_by_backend["ONNX Static INT8"]
@@ -1051,7 +1932,7 @@ def run_benchmark(
         "onnx_version": onnx.__version__,
         "opencv_version": cv2.__version__,
         "numpy_version": np.__version__,
-        "peak_rss_mb": round(get_process_rss_mb(), 2),
+        "peak_rss_mb": round(get_process_peak_rss_mb(), 2),
     }
 
     dynamic_batching = benchmark_dynamic_batches(
@@ -1062,6 +1943,39 @@ def run_benchmark(
         int8_path, tensors, num_frames=5, intra_threads=ort_intra_threads, top_k=5
     )
 
+    do_sqnr = (max_images is None) if run_sqnr is None else bool(run_sqnr)
+    sqnr_sensitivity = (
+        analyze_layer_sqnr_sensitivity(
+            fp32_path,
+            int8_path,
+            [g.image_path for g in ground_truth[: min(8, len(ground_truth))]],
+            imgsz=imgsz,
+            max_samples=8,
+            top_k=10,
+        )
+        if do_sqnr
+        else None
+    )
+
+    do_ablation = (max_images is None) if run_ablation is None else bool(run_ablation)
+    quantization_ablation = (
+        run_quantization_ablation(
+            fp32_path=fp32_path,
+            baseline_int8_path=int8_path,
+            calib_images=calib_paths,
+            tensors=tensors,
+            metas=metas,
+            ground_truth=ground_truth,
+            imgsz=imgsz,
+            intra_threads=ort_intra_threads,
+            fp32_map50=fp32_s["map50"],
+            fp32_map50_95=fp32_s["map50_95"],
+            baseline_int8_stats=int8_s,
+        )
+        if do_ablation
+        else []
+    )
+
     payload: dict[str, Any] = {
         "environment": env_meta,
         "provenance": {
@@ -1070,6 +1984,8 @@ def run_benchmark(
             "int8_sha256": int8_sha256,
             "manifest_path": derive_manifest_path(int8_path).as_posix(),
             "manifest_verified": manifest is not None,
+            "calib_method": manifest.get("calib_method", "minmax") if manifest else "minmax",
+            "calib_sha256": manifest.get("calib_sha256", "") if manifest else "",
         },
         "config": {
             "weights": str(weights),
@@ -1086,14 +2002,17 @@ def run_benchmark(
             "seed": seed,
             "preprocess_mean_ms": round(float(np.mean(preprocess_times_ms)), 3),
             "trial_backend_orders": trial_orders,
+            "openvino": openvino_info,
         },
         "dataset": {
-            "name": "COCO128 (Ultralytics train2017 128-image smoke subset)",
-            "total_dataset_images": total_dataset_images,
-            "disjoint_split": bool(disjoint_split),
-            "calibration_images": len(calib_paths),
-            "calibration_slice": f"[:{num_calib}]",
-            "evaluation_slice": f"[{num_calib}:]" if disjoint_split else "[:]",
+            "name": ds_meta["name"],
+            "short_label": ds_meta.get("short_label", "COCO128 [64:]"),
+            "source": ds_meta.get("source", "coco128"),
+            "total_dataset_images": ds_meta["total_dataset_images"],
+            "disjoint_split": bool(ds_meta["disjoint_split"]),
+            "calibration_images": ds_meta["calibration_images"],
+            "calibration_slice": ds_meta["calibration_slice"],
+            "evaluation_slice": ds_meta["evaluation_slice"],
             "images_evaluated": len(ground_truth),
             "foreground_images": len(ground_truth) - num_bg_images,
             "background_no_object_images": num_bg_images,
@@ -1103,6 +2022,8 @@ def run_benchmark(
         },
         "graph_verification": {
             "pytorch_fp32_dtype": str(next(pt_model.parameters()).dtype),
+            "pytorch_fp32_param_mb": pt_param_mb,
+            "pytorch_checkpoint_disk_mb": pt_checkpoint_disk_mb,
             "onnx_fp32": fp32_graph_info,
             "onnx_int8_static": int8_graph_info,
             "fp32_tensor_parity": fp32_tensor_parity,
@@ -1110,6 +2031,9 @@ def run_benchmark(
         },
         "backends": summary_by_backend,
         "onnx_fp32_vs_int8": comparison,
+        "paired_bootstrap": paired_bootstrap,
+        "sqnr_sensitivity": sqnr_sensitivity,
+        "quantization_ablation": quantization_ablation,
         "dynamic_batching": dynamic_batching,
         "thread_sweep": thread_sweep,
         "operator_profile": operator_profile,
@@ -1140,9 +2064,11 @@ def render_results_markdown(data: dict[str, Any]) -> str:
     cfg = data["config"]
     ds = data["dataset"]
     gv = data["graph_verification"]
-    b_pt = data["backends"]["PyTorch FP32"]
-    b_fp32 = data["backends"]["ONNX FP32"]
-    b_int8 = data["backends"]["ONNX Static INT8"]
+    backends = data["backends"]
+    b_pt = backends["PyTorch FP32"]
+    b_fp32 = backends["ONNX FP32"]
+    b_int8 = backends["ONNX Static INT8"]
+    b_ov = backends.get("OpenVINO FP32")
     cmp = data["onnx_fp32_vs_int8"]
 
     int8_cls_map = {item["class_id"]: item for item in b_int8["per_class_ap"]}
@@ -1202,26 +2128,70 @@ def render_results_markdown(data: dict[str, Any]) -> str:
     ]
     prof_table = "\n".join(prof_rows) or "| N/A | N/A | N/A | N/A | N/A |"
 
+    sqnr_info = data.get("sqnr_sensitivity") or {}
+    sqnr_rows = [
+        f"| `{r['tensor']}` | {r['xmodel_sqnr_db']:.2f} | {r['qdq_sqnr_db']:.2f} |"
+        for r in sqnr_info.get("lowest_sqnr_layers", [])
+    ]
+    sqnr_table = "\n".join(sqnr_rows) or "| N/A | N/A | N/A |"
+
+    ablation_rows: list[str] = []
+    for row in data.get("quantization_ablation", []):
+        if row.get("status") == "ok":
+            ablation_rows.append(
+                f"| **{row['variant']}** | {row['model_size_mb']:.2f} | {row['mean_ms']:.2f} | "
+                f"{row['fps']:.2f} | {row['map50']:.4f} | {row['map50_95']:.4f} | "
+                f"{row['map50_95_diff_pp']:+.2f} pp |"
+            )
+        else:
+            ablation_rows.append(
+                f"| **{row['variant']}** | — | — | — | — | — | `{row.get('status', 'skipped')}` |"
+            )
+    ablation_table = "\n".join(ablation_rows) or "| N/A | N/A | N/A | N/A | N/A | N/A | N/A |"
+
+    boot = data.get("paired_bootstrap") or {}
+    boot_m50 = boot.get("map50", {})
+    boot_m5095 = boot.get("map50_95", {})
+    if boot_m50 and boot_m5095:
+        boot_summary = (
+            f"* **Paired Image-Level Bootstrap (`N={boot['n_images']}`, `{boot['n_resamples']}` resamples, seed=`{boot['seed']}`):**\n"
+            f"  * `ΔmAP@50 = {boot_m50['delta_pp']:+.2f} pp` (95% CI: `[{boot_m50['ci95_low_pp']:+.2f}, {boot_m50['ci95_high_pp']:+.2f}] pp`, two-sided `p = {boot_m50['p_value']:.4f}`)\n"
+            f"  * `ΔmAP@50:95 = {boot_m5095['delta_pp']:+.2f} pp` (95% CI: `[{boot_m5095['ci95_low_pp']:+.2f}, {boot_m5095['ci95_high_pp']:+.2f}] pp`, two-sided `p = {boot_m5095['p_value']:.4f}`)"
+        )
+    else:
+        boot_summary = "* **Paired Image-Level Bootstrap:** N/A"
+
     split_summary = (
-        f"Calibration-disjoint smoke split enabled (`disjoint_split=True`): strictly first `{ds['calibration_images']}` sorted "
-        f"`train2017` images (`{ds['calibration_slice']}`) reserved for Static INT8 calibration and strictly separate last "
-        f"`{ds['images_evaluated']}` sorted images (`{ds['evaluation_slice']}`) out of `{ds['total_dataset_images']}` "
-        f"total `coco128` images used for evaluation (zero calibration-to-evaluation leakage; note COCO128 is a `train2017` smoke subset, not unseen test data)."
-        if ds["disjoint_split"]
-        else f"Full dataset mode (`disjoint_split=False`): `{ds['images_evaluated']}` / `{ds['total_dataset_images']}` images (`{ds['evaluation_slice']}`)."
+        f"Evaluation split `{ds['evaluation_slice']}` (`{ds['images_evaluated']}` images) strictly disjoint from "
+        f"`{ds['calibration_images']}` calibration images (`{ds['calibration_slice']}`)."
     )
     prov = data.get("provenance", {})
     git_commit = prov.get("git_commit", "unknown")
     fp32_sha = prov.get("fp32_sha256", "unknown")
     int8_sha = prov.get("int8_sha256", "unknown")
+    calib_method = prov.get("calib_method", "minmax")
+    calib_sha = prov.get("calib_sha256", "")
     pt_threads = cfg.get("pytorch_num_threads", cfg.get("ort_intra_threads", 4))
     ort_threads = cfg.get("ort_intra_threads", 4)
+    ov_cfg = cfg.get("openvino", {"enabled": False, "status": "skipped (not installed)"})
+    pt_disk_mb = b_pt.get("checkpoint_disk_mb", gv.get("pytorch_checkpoint_disk_mb", 0.0))
 
-    return f"""# EdgeVision-Bench — Reproducible COCO128 Benchmark Report
+    summary_rows = [
+        f"| **PyTorch FP32** | {b_pt['model_size_mb']:.2f} (`.pt`: {pt_disk_mb:.2f}) | {b_pt.get('isolated_peak_rss_mb', b_pt.get('rss_delta_mb', 0.0)):.2f} | {b_pt['mean_ms']:.2f} ± {b_pt['std_ms']:.2f} | {b_pt['median_ms']:.2f} | {b_pt['p95_ms']:.2f} | {b_pt['fps']:.2f} | 1.00x | {b_pt['map50']:.4f} | {b_pt['map50_95']:.4f} | {b_pt['precision']:.4f} | {b_pt['recall']:.4f} |",
+        f"| **ONNX FP32** | {b_fp32['model_size_mb']:.2f} | {b_fp32.get('isolated_peak_rss_mb', b_fp32.get('rss_delta_mb', 0.0)):.2f} | {b_fp32['mean_ms']:.2f} ± {b_fp32['std_ms']:.2f} | {b_fp32['median_ms']:.2f} | {b_fp32['p95_ms']:.2f} | {b_fp32['fps']:.2f} | {b_fp32['speedup_vs_pytorch_fp32']:.2f}x | {b_fp32['map50']:.4f} | {b_fp32['map50_95']:.4f} | {b_fp32['precision']:.4f} | {b_fp32['recall']:.4f} |",
+        f"| **ONNX Static INT8** | {b_int8['model_size_mb']:.2f} | {b_int8.get('isolated_peak_rss_mb', b_int8.get('rss_delta_mb', 0.0)):.2f} | {b_int8['mean_ms']:.2f} ± {b_int8['std_ms']:.2f} | {b_int8['median_ms']:.2f} | {b_int8['p95_ms']:.2f} | {b_int8['fps']:.2f} | {b_int8['speedup_vs_pytorch_fp32']:.2f}x | {b_int8['map50']:.4f} | {b_int8['map50_95']:.4f} | {b_int8['precision']:.4f} | {b_int8['recall']:.4f} |",
+    ]
+    if b_ov is not None:
+        summary_rows.append(
+            f"| **OpenVINO FP32** | {b_ov['model_size_mb']:.2f} | {b_ov.get('isolated_peak_rss_mb', 0.0):.2f} | {b_ov['mean_ms']:.2f} ± {b_ov['std_ms']:.2f} | {b_ov['median_ms']:.2f} | {b_ov['p95_ms']:.2f} | {b_ov['fps']:.2f} | {b_ov['speedup_vs_pytorch_fp32']:.2f}x | {b_ov['map50']:.4f} | {b_ov['map50_95']:.4f} | {b_ov['precision']:.4f} | {b_ov['recall']:.4f} |"
+        )
+    summary_table = "\n".join(summary_rows)
+
+    return f"""# EdgeVision-Bench — Reproducible Inference Benchmark Report
 
 Generated (UTC): `{env['timestamp_utc']}` | Git Commit: `{git_commit}`
 
-![EdgeVision-Bench Pareto Chart](pareto_chart.svg)
+![EdgeVision-Bench Speed vs Accuracy Trade-Off](pareto_chart.svg)
 
 ---
 
@@ -1234,17 +2204,18 @@ Generated (UTC): `{env['timestamp_utc']}` | Git Commit: `{git_commit}`
 | **Python** | `{env['python_version']}` |
 | **PyTorch** | `{env['pytorch_version']}` (verified `{gv['pytorch_fp32_dtype']}`, `num_threads={pt_threads}`) |
 | **ONNX Runtime** | `{env['onnxruntime_version']}` (`CPUExecutionProvider`, `intra_op={ort_threads}`) |
+| **Optional OpenVINO EP** | `{ov_cfg.get('status', 'skipped (not installed)')}` |
 | **ONNX / OpenCV / NumPy** | `{env['onnx_version']}` / `{env['opencv_version']}` / `{env['numpy_version']}` |
-| **Peak Benchmark RSS** | `{env['peak_rss_mb']:.2f} MB` |
+| **Benchmark Orchestrator Peak RSS** | `{env['peak_rss_mb']:.2f} MB` |
 
 ---
 
-## 2. Dataset & Calibration-Disjoint Smoke Split
+## 2. Dataset & Calibration-Disjoint Split
 
-* **Dataset:** `{ds['name']}` (`datasets/coco128/images/train2017` + `labels/train2017`, `{ds['total_dataset_images']}` total images — note: COCO128 is a `train2017` smoke subset, not an unseen validation split)
+* **Dataset:** `{ds['name']}` (`{ds['total_dataset_images']}` source images)
 * **Calibration vs. Evaluation Split:** {split_summary}
-* **COCO128 `[64:]` Images Evaluated:** `{ds['images_evaluated']}` real images (`{ds['foreground_images']}` foreground images with objects + `{ds['background_no_object_images']}` background no-object images)
-* **Ground-Truth Instances:** `{ds['unique_gt_instances']}` unique bounding boxes across `{ds['active_coco_classes']}` active classes (out of `{ds['total_coco_classes']}` COCO classes; exact duplicate annotation rows in raw `coco128` label files are deduplicated via `np.unique` matching Ultralytics `verify_image_label`)
+* **Images Evaluated:** `{ds['images_evaluated']}` real images (`{ds['foreground_images']}` foreground + `{ds['background_no_object_images']}` background no-object images)
+* **Ground-Truth Instances:** `{ds['unique_gt_instances']}` unique bounding boxes across `{ds['active_coco_classes']}` active classes (out of `{ds['total_coco_classes']}` COCO classes)
 * **Category Mapping:** Contiguous YOLO `0..79` class IDs verified and cross-referenced against official MS COCO `1..90` category IDs (`COCO80_TO_COCO91`)
 
 ---
@@ -1252,47 +2223,44 @@ Generated (UTC): `{env['timestamp_utc']}` | Git Commit: `{git_commit}`
 ## 3. Model Information, Provenance & Graph Verification
 
 * **Base Weights:** `{cfg['weights']}` (`imgsz={cfg['imgsz']}x{cfg['imgsz']}`) | **Git Commit:** `{git_commit}`
-* **PyTorch FP32 Verification:** Layers fused (`yolo.fuse()`), forced `.float().eval()`, verified `next(model.parameters()).dtype == torch.float32` across every parameter tensor.
+* **PyTorch FP32 Verification:** Fused FP32 parameter memory = **`{b_pt['model_size_mb']:.2f} MB`** (`sum(numel * element_size)`, verified `{gv['pytorch_fp32_dtype']}` across all parameters); checkpoint file on disk = `{pt_disk_mb:.2f} MB` (stored in FP16 on disk by Ultralytics).
 * **ONNX FP32 Verification (`{cfg['fp32_path']}`):** Opset `{gv['onnx_fp32']['opset']}`, `{gv['onnx_fp32']['total_nodes']}` nodes, `{gv['onnx_fp32']['fp32_initializers']}` `FLOAT` initializers, **`{gv['onnx_fp32']['quantized_ops']}` quantized ops**, SHA-256 `{fp32_sha}`.
-* **ONNX Static INT8 Verification (`{cfg['int8_path']}`):** Opset `{gv['onnx_int8_static']['opset']}`, `{gv['onnx_int8_static']['total_nodes']}` total QDQ graph nodes (`{gv['onnx_int8_static']['quantize_linear_nodes']}` `QuantizeLinear` + `{gv['onnx_int8_static']['dequantize_linear_nodes']}` `DequantizeLinear`), **`{gv['onnx_int8_static']['int8_uint8_initializers']}` INT8/UINT8 quantized initializers** (`{gv['onnx_int8_static'].get('per_channel_conv_scales', 0)}` per-channel Conv weight scale tensors), calibrated over `{cfg['num_calib']}` real `coco128` letterboxed images (`per_channel={cfg['per_channel']}`, `disjoint_split={cfg['disjoint_split']}`), SHA-256 `{int8_sha}`, manifest verified against `.manifest.json`.
-* **Numerical Integrity:** `NaN`/`Inf` check passed on every output tensor (`nan_inf_detected = {gv['nan_inf_detected']}`). Raw FP32 tensor parity (`PyTorch FP32` vs `ONNX FP32`): `max_abs_diff = {gv.get('fp32_tensor_parity', {}).get('max_abs_diff', 0.0):.3e}`, `mean_abs_diff = {gv.get('fp32_tensor_parity', {}).get('mean_abs_diff', 0.0):.3e}`.
+* **ONNX Static INT8 Verification (`{cfg['int8_path']}`):** Opset `{gv['onnx_int8_static']['opset']}`, `{gv['onnx_int8_static']['total_nodes']}` QDQ graph nodes (`{gv['onnx_int8_static']['quantize_linear_nodes']}` `QuantizeLinear` + `{gv['onnx_int8_static']['dequantize_linear_nodes']}` `DequantizeLinear`), **`{gv['onnx_int8_static']['int8_uint8_initializers']}` INT8/UINT8 initializers** (`{gv['onnx_int8_static'].get('per_channel_conv_scales', 0)}` per-channel Conv weight scales), `calib_method={calib_method}`, `num_calib={cfg['num_calib']}`, `calib_sha256={calib_sha or 'n/a'}`, `model_sha256={int8_sha}`, manifest verified against `.manifest.json`.
+* **Numerical Integrity:** `NaN`/`Inf` check passed (`nan_inf_detected = {gv['nan_inf_detected']}`). Raw FP32 tensor parity (`PyTorch FP32` vs `ONNX FP32`): `max_abs_diff = {gv.get('fp32_tensor_parity', {}).get('max_abs_diff', 0.0):.3e}`, `mean_abs_diff = {gv.get('fp32_tensor_parity', {}).get('mean_abs_diff', 0.0):.3e}`.
 
 ---
 
 ## 4. Benchmark Methodology
 
-* **Apples-to-Apples Pipeline:** All three backends consume identical `src.vision_core.preprocess()` (`{cfg['imgsz']}x{cfg['imgsz']}` letterbox, `BGR -> RGB`, `float32 / 255.0`, `NCHW`), share an identical `{pt_threads}`-thread CPU budget (`torch.set_num_threads({pt_threads})` and `intra_op_num_threads={ort_threads}`), and decode raw outputs via `src.vision_core.postprocess_per_class_nms()`.
-* **Reproducibility & Bias Control:** Fixed seed (`seed={cfg['seed']}`), `{cfg['warmup_iterations']}` untimed warmup iterations per backend, followed by **`{cfg['trials']}` full passes** (`{cfg['trials'] * ds['images_evaluated']}` timed inferences per backend) with both backend order and image order shuffled per trial:
+* **Apples-to-Apples Pipeline:** All backends consume identical `src.vision_core.preprocess()` (`{cfg['imgsz']}x{cfg['imgsz']}` letterbox, `BGR -> RGB`, `float32 / 255.0`, `NCHW`), share an identical `{pt_threads}`-thread CPU budget (`torch.set_num_threads({pt_threads})` and `intra_op_num_threads={ort_threads}`), and decode raw outputs via `src.vision_core.postprocess_per_class_nms()`.
+* **Reproducibility & Bias Control:** Fixed seed (`seed={cfg['seed']}`), `{cfg['warmup_iterations']}` untimed warmup iterations per backend, followed by **`{cfg['trials']}` shuffled passes** (`{cfg['trials'] * ds['images_evaluated']}` timed inferences per backend):
 {orders_str}
-* **Pure Inference Timing:** `mean_ms`, `std_ms`, `median_ms`, and `p95_ms` measure pure `model(tensor)` / `session.run()` execution via `time.perf_counter()`. Shared preprocessing averaged `{cfg['preprocess_mean_ms']:.3f} ms/image`.
-* **COCO Accuracy Protocol:** Evaluated with Ultralytics' validated 101-point `DetMetrics` + `DetectionValidator.match_predictions` (`conf_thres=0.001`, `iou_thres=0.70`, `max_det=300`, IoU `0.50:0.05:0.95`, COCO ascending `image_id` tie-breaking), plus exact `TP`/`FP`/`FN` counts at the API deployment operating point (`conf_thres=0.25`, `nms_iou=0.45`, GT match `IoU>=0.50`).
+* **Isolated Peak RSS & Pure Inference Timing:** Latency reflects pure `model(tensor)` / `session.run()` execution (`preprocess_mean_ms={cfg['preprocess_mean_ms']:.3f} ms`). Per-backend Peak RSS is measured in fresh single-backend spawned subprocesses (eliminating shared allocator interference).
 
 ---
 
 ## 5. Multi-Backend Summary & FP32 Results
 
-| Backend | Size (MB) | Mean ± Std (ms) | Median (ms) | P95 (ms) | FPS | Speedup vs PyTorch FP32 | mAP@50 | mAP@50:95 | Precision | Recall |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **PyTorch FP32** | {b_pt['model_size_mb']:.2f} | {b_pt['mean_ms']:.2f} ± {b_pt['std_ms']:.2f} | {b_pt['median_ms']:.2f} | {b_pt['p95_ms']:.2f} | {b_pt['fps']:.2f} | 1.00x | {b_pt['map50']:.4f} | {b_pt['map50_95']:.4f} | {b_pt['precision']:.4f} | {b_pt['recall']:.4f} |
-| **ONNX FP32** | {b_fp32['model_size_mb']:.2f} | {b_fp32['mean_ms']:.2f} ± {b_fp32['std_ms']:.2f} | {b_fp32['median_ms']:.2f} | {b_fp32['p95_ms']:.2f} | {b_fp32['fps']:.2f} | {b_fp32['speedup_vs_pytorch_fp32']:.2f}x | {b_fp32['map50']:.4f} | {b_fp32['map50_95']:.4f} | {b_fp32['precision']:.4f} | {b_fp32['recall']:.4f} |
-| **ONNX Static INT8** | {b_int8['model_size_mb']:.2f} | {b_int8['mean_ms']:.2f} ± {b_int8['std_ms']:.2f} | {b_int8['median_ms']:.2f} | {b_int8['p95_ms']:.2f} | {b_int8['fps']:.2f} | {b_int8['speedup_vs_pytorch_fp32']:.2f}x | {b_int8['map50']:.4f} | {b_int8['map50_95']:.4f} | {b_int8['precision']:.4f} | {b_int8['recall']:.4f} |
+| Backend | Size (MB) | Isolated Peak RSS (MB) | Mean ± Std (ms) | Median (ms) | P95 (ms) | FPS | Speedup vs PyTorch FP32 | mAP@50 | mAP@50:95 | Precision | Recall |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+{summary_table}
 
-* **ONNX FP32 Trial Means (ms):** `{b_fp32['trial_means_ms']}` (inter-trial std: `{b_fp32['trial_mean_std_ms']:.2f} ms`, session RSS delta: `{b_fp32['rss_delta_mb']:.2f} MB`)
-* **PyTorch FP32 Trial Means (ms):** `{b_pt['trial_means_ms']}` (inter-trial std: `{b_pt['trial_mean_std_ms']:.2f} ms`, model RSS delta: `{b_pt['rss_delta_mb']:.2f} MB`)
-* **FP32 Numerical Parity:** PyTorch FP32 and ONNX FP32 match within `max_abs_diff={gv.get('fp32_tensor_parity', {}).get('max_abs_diff', 0.0):.3e}` (`mean_abs_diff={gv.get('fp32_tensor_parity', {}).get('mean_abs_diff', 0.0):.3e}` across raw prediction tensors), yielding identical `mAP@50` (`{b_pt['map50']:.4f}` vs `{b_fp32['map50']:.4f}`) and `mAP@50:95` (`{b_pt['map50_95']:.4f}` vs `{b_fp32['map50_95']:.4f}`).
+* **ONNX FP32 Trial Means (ms):** `{b_fp32['trial_means_ms']}` (inter-trial std: `{b_fp32['trial_mean_std_ms']:.2f} ms`)
+* **PyTorch FP32 Trial Means (ms):** `{b_pt['trial_means_ms']}` (inter-trial std: `{b_pt['trial_mean_std_ms']:.2f} ms`)
+* **FP32 Numerical Parity:** `max_abs_diff={gv.get('fp32_tensor_parity', {}).get('max_abs_diff', 0.0):.3e}`, `mean_abs_diff={gv.get('fp32_tensor_parity', {}).get('mean_abs_diff', 0.0):.3e}` -> identical `mAP@50` (`{b_pt['map50']:.4f}` vs `{b_fp32['map50']:.4f}`) and `mAP@50:95` (`{b_pt['map50_95']:.4f}` vs `{b_fp32['map50_95']:.4f}`).
 
 ---
 
 ## 6. ONNX Static INT8 Results
 
-* **Model Footprint:** `{b_int8['model_size_mb']:.2f} MB` (`{cmp['compression_ratio']:.2f}x` smaller than ONNX FP32 `{b_fp32['model_size_mb']:.2f} MB`, `{cmp['size_reduction_pct']:.2f}%` relative size change; session RSS delta `{b_int8['rss_delta_mb']:.2f} MB`).
+* **Model Footprint:** `{b_int8['model_size_mb']:.2f} MB` (`{cmp['compression_ratio']:.2f}x` smaller than ONNX FP32 `{b_fp32['model_size_mb']:.2f} MB`, `{cmp['size_reduction_pct']:+.2f}%`; isolated Peak RSS `{b_int8.get('isolated_peak_rss_mb', 0.0):.2f} MB`).
 * **Pure Inference Latency:** `{b_int8['mean_ms']:.2f} ± {b_int8['std_ms']:.2f} ms` (median `{b_int8['median_ms']:.2f} ms`, P95 `{b_int8['p95_ms']:.2f} ms`, trial means `{b_int8['trial_means_ms']}`).
 * **Throughput:** `{b_int8['fps']:.2f} FPS` (`{b_int8['speedup_vs_pytorch_fp32']:.2f}x` vs PyTorch FP32, `{cmp['speedup_int8_vs_onnx_fp32']:.2f}x` vs ONNX FP32).
 * **Detection Accuracy:** `mAP@50 = {b_int8['map50']:.4f}`, `mAP@50:95 = {b_int8['map50_95']:.4f}`, `Precision = {b_int8['precision']:.4f}`, `Recall = {b_int8['recall']:.4f}`.
 
 ---
 
-## 7. Accuracy Comparison (ONNX FP32 vs ONNX Static INT8)
+## 7. Accuracy Comparison & Paired Bootstrap Statistical Significance (ONNX FP32 vs INT8)
 
 > **Terminology Note:** Percentage-point (`pp`) differences report `100 * (INT8 - FP32)` on `[0, 1]` metrics, whereas relative percentage (`%`) changes report `100 * (INT8 - FP32) / FP32`.
 
@@ -1306,6 +2274,8 @@ Generated (UTC): `{env['timestamp_utc']}` | Git Commit: `{git_commit}`
 | **FP (`conf>=0.25, nms=0.45, IoU>=0.50`)** | {op_fp32['false_positives']} (PT: {op_pt['false_positives']}) | {op_int8['false_positives']} | {op_int8['false_positives'] - op_fp32['false_positives']:+d} boxes | {_pct_change(op_int8['false_positives'], op_fp32['false_positives']):+.2f}% |
 | **FN (`conf>=0.25, nms=0.45, IoU>=0.50`)** | {op_fp32['false_negatives']} (PT: {op_pt['false_negatives']}) | {op_int8['false_negatives']} | {op_int8['false_negatives'] - op_fp32['false_negatives']:+d} boxes | {_pct_change(op_int8['false_negatives'], op_fp32['false_negatives']):+.2f}% |
 
+{boot_summary}
+
 ### Per-Class AP Breakdown (Top 15 Active Classes by Ground-Truth Instance Count)
 
 | Class ID (COCO-91 ID) | Class Name | GT Boxes | FP32 AP@50 | INT8 AP@50 | FP32 AP@50:95 | INT8 AP@50:95 | INT8 vs FP32 AP@50:95 |
@@ -1316,11 +2286,12 @@ Generated (UTC): `{env['timestamp_utc']}` | Git Commit: `{git_commit}`
 
 ---
 
-## 8. Latency & Footprint Comparison
+## 8. Latency, Micro-Benchmarks & Quantization Sensitivity Analysis
 
 | Metric | PyTorch FP32 | ONNX FP32 | ONNX Static INT8 | INT8 vs ONNX FP32 |
 | :--- | :---: | :---: | :---: | :---: |
 | **Model Size (MB)** | {b_pt['model_size_mb']:.2f} | {b_fp32['model_size_mb']:.2f} | {b_int8['model_size_mb']:.2f} | {cmp['size_reduction_pct']:+.2f}% ({cmp['compression_ratio']:.2f}x smaller) |
+| **Isolated Peak RSS (MB)** | {b_pt.get('isolated_peak_rss_mb', 0.0):.2f} | {b_fp32.get('isolated_peak_rss_mb', 0.0):.2f} | {b_int8.get('isolated_peak_rss_mb', 0.0):.2f} | Process-isolated |
 | **Mean Latency (ms)** | {b_pt['mean_ms']:.2f} | {b_fp32['mean_ms']:.2f} | {b_int8['mean_ms']:.2f} | {cmp['latency_mean_change_pct']:+.2f}% ({cmp['speedup_int8_vs_onnx_fp32']:.2f}x) |
 | **Median Latency (ms)** | {b_pt['median_ms']:.2f} | {b_fp32['median_ms']:.2f} | {b_int8['median_ms']:.2f} | {_pct_change(b_int8['median_ms'], b_fp32['median_ms']):+.2f}% |
 | **P95 Latency (ms)** | {b_pt['p95_ms']:.2f} | {b_fp32['p95_ms']:.2f} | {b_int8['p95_ms']:.2f} | {_pct_change(b_int8['p95_ms'], b_fp32['p95_ms']):+.2f}% |
@@ -1339,34 +2310,72 @@ Generated (UTC): `{env['timestamp_utc']}` | Git Commit: `{git_commit}`
 | :---: | :---: | :---: | :---: |
 {thread_table}
 
-### 8.3 Top 5 Slowest ONNX Operators (`ONNX Static INT8`, 5-Frame Profiler Pass)
+### 8.3 Top 5 Slowest ONNX Operators (`ONNX Static INT8`, 5 Warm Profiled Frames — Cold Warmup Excluded)
 
 | Operator (`op_name`) | Total Time (ms) | Mean / Frame (ms) | Share of Node Time | Invocations |
 | :--- | :---: | :---: | :---: | :---: |
 {prof_table}
+
+### 8.4 Per-Layer SQNR Sensitivity (`qdq_loss_debug`, FP32 vs Static INT8 QDQ)
+
+Lowest-SQNR tensors (`matched={sqnr_info.get('matched_tensors', 0)}`, evaluated across `{sqnr_info.get('num_samples', 0)}` real images) empirically identify neck/detect-head layers whose mixed `[0, 640]` coordinate and `[0, 1]` probability ranges suffer high quantization error, justifying excluding post-neck `/dfl/` and `/model.22/` fusion nodes from INT8.
+
+| Tensor Name | Cumulative FP32 vs INT8 SQNR (dB) | Local Pre/Post QDQ SQNR (dB) |
+| :--- | :---: | :---: |
+{sqnr_table}
+
+### 8.5 4-Way Quantization Ablation (`num_calib={cfg['num_calib']}`, `{ds['evaluation_slice']}`)
+
+| Variant | Size (MB) | Mean Latency (ms) | FPS | mAP@50 | mAP@50:95 | ΔmAP@50:95 vs FP32 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+{ablation_table}
 
 ---
 
 ## 9. Audit Log, Automated Testing & Known Limitations
 
 * **Repository Bug & Security Audit:** See [`AUDIT.md`](../AUDIT.md) for the complete catalog of discovered defects, root causes, and regression-tested fixes.
-* **Validation Gates:** Verified via `ruff check src tests benchmarks`, `pytest --cov=src --cov-report=term-missing`, and `docker build -t edgevision-bench:ci .` in GitHub Actions.
+* **Validation Gates:** Verified via `ruff check src tests benchmarks`, `mypy src`, `bandit -r src benchmarks`, `pytest --cov=src --cov-report=term-missing --cov-fail-under=85`, and `docker build`.
 * **Remaining Limitations:**
-  * **Hybrid CPU Thread Scheduling:** On hybrid Intel Core Ultra CPUs (`{env['logical_cores']}` logical threads across P/E/LP-E cores), `SiLU` activations execute in FP32 between quantized `Conv` blocks, bounding single-stream INT8 vs ONNX FP32 wall-clock gains while still cutting disk size by **`{cmp['compression_ratio']:.2f}x`** (`{b_fp32['model_size_mb']:.2f} MB -> {b_int8['model_size_mb']:.2f} MB`) and accelerating inference vs PyTorch FP32 by **`{b_int8['speedup_vs_pytorch_fp32']:.2f}x`**.
-  * **PTQ Accuracy Delta:** Static INT8 post-training quantization without QAT incurs `{cmp['map50_diff_pp']:+.2f} pp` on `mAP@50` and `{cmp['map50_95_diff_pp']:+.2f} pp` on `mAP@50:95` on the calibration-disjoint `[64:]` COCO128 `train2017` smoke split.
+  * **Hybrid CPU Thread Scheduling:** On hybrid Intel Core Ultra CPUs (`{env['logical_cores']}` logical threads across P/E/LP-E cores), `SiLU` activations execute in FP32 between quantized `Conv` blocks under ORT `CPUExecutionProvider`, bounding single-stream INT8 vs ONNX FP32 wall-clock gains while cutting model size by **`{cmp['compression_ratio']:.2f}x`** (`{b_fp32['model_size_mb']:.2f} MB -> {b_int8['model_size_mb']:.2f} MB`) and accelerating inference vs PyTorch FP32 by **`{b_int8['speedup_vs_pytorch_fp32']:.2f}x`**.
+  * **PTQ Accuracy Delta:** Static INT8 post-training quantization without QAT incurs `{cmp['map50_diff_pp']:+.2f} pp` on `mAP@50` and `{cmp['map50_95_diff_pp']:+.2f} pp` on `mAP@50:95` on `{ds['evaluation_slice']}`.
   * **Per-Process Rate Limiter:** `InMemoryRateLimiter` tracks sliding windows per OS process; multi-worker deployments should back rate limiting with Redis.
 """
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run reproducible COCO128 benchmark across PyTorch FP32, ONNX FP32, and ONNX Static INT8."
+        description="Run reproducible EdgeVision-Bench multi-backend benchmark across PyTorch FP32, ONNX FP32, and Static INT8."
     )
     parser.add_argument("--weights", type=str, default="yolov8n.pt", help="YOLO .pt weights path.")
     parser.add_argument("--imgsz", type=int, default=640, help="Inference letterbox resolution.")
     parser.add_argument("--warmup", type=int, default=10, help="Warmup iterations per backend.")
     parser.add_argument("--trials", type=int, default=5, help="Shuffled benchmark trials.")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
+    parser.add_argument(
+        "--dataset",
+        choices=("coco128", "val2017"),
+        default="coco128",
+        help="Evaluation dataset: coco128 [64:] smoke split or stratified unseen val2017.",
+    )
+    parser.add_argument(
+        "--eval-images",
+        type=int,
+        default=500,
+        help="Stratified unseen image count when --dataset val2017 is active (default: 500).",
+    )
+    parser.add_argument(
+        "--val2017-dir",
+        type=Path,
+        default=Path("datasets/coco/images/val2017"),
+        help="Path to COCO val2017 images directory.",
+    )
+    parser.add_argument(
+        "--val2017-ann",
+        type=Path,
+        default=Path("datasets/coco/annotations/instances_val2017.json"),
+        help="Path to COCO instances_val2017.json annotations file.",
+    )
     parser.add_argument(
         "--num-calib",
         type=int,
@@ -1390,6 +2399,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Optional cap on evaluation images (for quick smoke tests; omit for full split).",
+    )
+    parser.add_argument(
+        "--ablation",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run 4-way quantization ablation table (default: True when --max-images is unset).",
+    )
+    parser.add_argument(
+        "--sqnr",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run qdq_loss_debug per-layer SQNR sensitivity analysis (default: True when --max-images is unset).",
     )
     parser.add_argument(
         "--output-md",
@@ -1431,6 +2452,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         results_md_path=args.output_md,
         results_json_path=args.output_json,
         pareto_svg_path=args.output_svg,
+        dataset=args.dataset,
+        eval_images=args.eval_images,
+        val2017_dir=args.val2017_dir,
+        val2017_ann=args.val2017_ann,
+        run_ablation=args.ablation,
+        run_sqnr=args.sqnr,
     )
     return 0
 

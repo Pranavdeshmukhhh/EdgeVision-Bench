@@ -7,6 +7,7 @@ import hashlib
 import importlib.metadata
 import json
 import logging
+import math
 import shutil
 import tempfile
 import warnings
@@ -23,6 +24,7 @@ from onnxruntime.quantization import (
     CalibrationMethod,
     QuantFormat,
     QuantType,
+    qdq_loss_debug,
     quantize_static,
 )
 from onnxruntime.quantization.shape_inference import quant_pre_process
@@ -87,6 +89,19 @@ def compute_file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def compute_calib_sha256(image_paths: Sequence[Path | str]) -> str:
+    """Compute deterministic hex SHA-256 over sorted calibration image filenames and raw bytes."""
+    digest = hashlib.sha256()
+    resolved = sorted((Path(p) for p in image_paths), key=lambda p: p.name)
+    for img_path in resolved:
+        digest.update(img_path.name.encode("utf-8"))
+        digest.update(b"\x00")
+        with img_path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65_536), b""):
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
 def get_git_commit(repo_root: Path | None = None) -> str:
     """Read current git commit SHA from .git metadata without spawning a subprocess."""
     root = repo_root or Path(__file__).resolve().parent.parent
@@ -131,15 +146,27 @@ def write_quant_manifest(
     per_channel: bool,
     quant_format: QuantFormat,
     num_calib: int | None = None,
+    calib_method: str = "minmax",
+    calib_sha256: str | None = None,
 ) -> Path:
     """Write sidecar provenance manifest alongside an exported Static INT8 ONNX model."""
     manifest_path = derive_manifest_path(int8_output_path)
-    calib_names = [Path(p).name for p in calib_images]
+    calib_paths = [Path(p) for p in calib_images]
+    calib_names = [p.name for p in calib_paths]
+    if calib_sha256 is not None:
+        resolved_calib_sha = calib_sha256
+    elif calib_paths and all(p.is_file() for p in calib_paths):
+        resolved_calib_sha = compute_calib_sha256(calib_paths)
+    else:
+        resolved_calib_sha = ""
+
     payload: dict[str, Any] = {
         "model_sha256": compute_file_sha256(int8_output_path),
         "fp32_sha256": compute_file_sha256(fp32_model_path) if fp32_model_path.is_file() else "",
         "weights": str(weights),
         "num_calib": int(num_calib) if num_calib is not None else len(calib_names),
+        "calib_method": calib_method.lower(),
+        "calib_sha256": resolved_calib_sha,
         "calib_files": calib_names,
         "per_channel": bool(per_channel),
         "quant_format": quant_format.name.lower(),
@@ -236,6 +263,7 @@ class LetterboxCalibrationDataReader(CalibrationDataReader):
         self._index = 0
         self.samples_fed = 0
         self.fed_files: list[str] = []
+        self.fed_paths: list[Path] = []
 
     def get_next(self) -> dict[str, np.ndarray] | None:
         while self._index < len(self.image_paths):
@@ -248,6 +276,7 @@ class LetterboxCalibrationDataReader(CalibrationDataReader):
             tensor, _ = preprocess(img_bgr, imgsz=self.imgsz)
             self.samples_fed += 1
             self.fed_files.append(img_path.name)
+            self.fed_paths.append(img_path)
             return {self.input_name: tensor}
         return None
 
@@ -255,6 +284,7 @@ class LetterboxCalibrationDataReader(CalibrationDataReader):
         self._index = 0
         self.samples_fed = 0
         self.fed_files = []
+        self.fed_paths = []
 
 
 def _find_sensitive_head_nodes(model_path: Path) -> list[str]:
@@ -292,7 +322,8 @@ def export_fp32_onnx(
     if dynamic:
         # Export batch-axis-only dynamic graph (['batch', 3, imgsz, imgsz]) so spatial 640x640 stays static.
         yolo.fuse()
-        pt_model = yolo.model.to("cpu").float().eval()
+        raw_model: Any = yolo.model
+        pt_model = raw_model.to("cpu").float().eval()
         for mod in pt_model.modules():
             if hasattr(mod, "export"):
                 mod.export = True
@@ -306,7 +337,7 @@ def export_fp32_onnx(
             warnings.simplefilter("ignore", DeprecationWarning)
             torch.onnx.export(
                 pt_model,
-                dummy,
+                (dummy,),
                 str(fp32_output_path),
                 opset_version=opset,
                 input_names=["images"],
@@ -356,7 +387,7 @@ def quantize_fp32_to_int8_static(
                 output_model_path=str(preproc_path),
                 skip_symbolic_shape=False,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             # ORT SymbolicShapeInference raises bare Exception on symbolic batch or Resize/Split ops
             logger.info("Retrying quant_pre_process with skip_symbolic_shape=True (%s)", exc)
             quant_pre_process(
@@ -407,6 +438,7 @@ def quantize_fp32_to_int8_static(
         if stats_out is not None:
             stats_out["samples_fed"] = reader.samples_fed
             stats_out["calib_files"] = list(reader.fed_files)
+            stats_out["calib_paths"] = list(reader.fed_paths)
 
     onnx.checker.check_model(onnx.load(str(int8_output_path)))
     logger.info(
@@ -417,6 +449,90 @@ def quantize_fp32_to_int8_static(
         int8_output_path.stat().st_size / (1024 * 1024),
     )
     return int8_output_path
+
+
+def analyze_layer_sqnr_sensitivity(
+    fp32_model_path: Path,
+    int8_qdq_model_path: Path,
+    sample_images: Sequence[Path],
+    *,
+    imgsz: int = 640,
+    max_samples: int = 8,
+    top_k: int = 10,
+) -> dict[str, Any]:
+    """Rank lowest-SQNR (most quantization-sensitive) intermediate tensors in dB via qdq_loss_debug."""
+    selected = [Path(p) for p in sample_images[: max(1, max_samples)]]
+    if not selected:
+        raise ValueError("analyze_layer_sqnr_sensitivity requires at least one sample image")
+
+    fp32_raw = onnx.load(str(fp32_model_path))
+    if not fp32_raw.graph.input:
+        raise ValueError(f"FP32 model {fp32_model_path} has no graph inputs")
+    input_name = str(fp32_raw.graph.input[0].name)
+    del fp32_raw
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        fp32_aug = tmp_path / "fp32_aug.onnx"
+        int8_aug = tmp_path / "int8_aug.onnx"
+        qdq_loss_debug.modify_model_output_intermediate_tensors(fp32_model_path, fp32_aug)
+        qdq_loss_debug.modify_model_output_intermediate_tensors(int8_qdq_model_path, int8_aug)
+
+        fp32_reader = LetterboxCalibrationDataReader(
+            selected, input_name=input_name, imgsz=imgsz, min_images=1
+        )
+        qdq_reader = LetterboxCalibrationDataReader(
+            selected, input_name=input_name, imgsz=imgsz, min_images=1
+        )
+        float_acts = qdq_loss_debug.collect_activations(
+            str(fp32_aug),
+            fp32_reader,
+            execution_providers=["CPUExecutionProvider"],
+        )
+        qdq_acts = qdq_loss_debug.collect_activations(
+            str(int8_aug),
+            qdq_reader,
+            execution_providers=["CPUExecutionProvider"],
+        )
+
+    raw_matched = qdq_loss_debug.create_activation_matching(qdq_acts, float_acts)
+    matched = {
+        name: entry
+        for name, entry in raw_matched.items()
+        if "pre_qdq" in entry and "post_qdq" in entry and entry.get("float")
+    }
+    errors = qdq_loss_debug.compute_activation_error(matched)
+
+    def _safe_sqnr(val: Any) -> float:
+        num = float(val)
+        return num if math.isfinite(num) else 999.0
+
+    ranked = sorted(
+        errors.items(),
+        key=lambda kv: (
+            _safe_sqnr(kv[1].get("xmodel_err", 999.0)),
+            _safe_sqnr(kv[1].get("qdq_err", 999.0)),
+            kv[0],
+        ),
+    )
+    lowest = [
+        {
+            "tensor": name,
+            "xmodel_sqnr_db": round(_safe_sqnr(vals.get("xmodel_err", 999.0)), 2),
+            "qdq_sqnr_db": round(_safe_sqnr(vals.get("qdq_err", 999.0)), 2),
+        }
+        for name, vals in ranked[:top_k]
+    ]
+    if lowest:
+        logger.info(
+            "Top lowest-SQNR sensitive tensors (FP32 vs INT8 dB): %s",
+            ", ".join(f"{r['tensor']}={r['xmodel_sqnr_db']:.2f}dB" for r in lowest[:5]),
+        )
+    return {
+        "num_samples": len(selected),
+        "matched_tensors": len(errors),
+        "lowest_sqnr_layers": lowest,
+    }
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -513,16 +629,17 @@ def run_export_pipeline(args: argparse.Namespace) -> tuple[Path, Path]:
         quant_format=qfmt,
         stats_out=quant_stats,
     )
-    fed_files = quant_stats.get("calib_files", calib_images)
-    samples_fed = quant_stats.get("samples_fed", len(fed_files))
+    fed_paths = quant_stats.get("calib_paths", calib_images)
+    samples_fed = quant_stats.get("samples_fed", len(fed_paths))
     write_quant_manifest(
         int8_path,
         fp32_model_path=fp32_path,
         weights=args.weights,
-        calib_images=fed_files,
+        calib_images=fed_paths,
         per_channel=per_channel,
         quant_format=qfmt,
         num_calib=samples_fed,
+        calib_method=args.calib_method,
     )
     return fp32_path, int8_path
 

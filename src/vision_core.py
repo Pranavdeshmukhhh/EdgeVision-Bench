@@ -186,6 +186,12 @@ def postprocess_per_class_nms(
         raise ValueError(f"max_det must be >= 1, got {max_det}")
 
     pred = _extract_prediction_matrix(raw_output)
+    expected_rows = 4 + len(class_names)
+    if pred.shape[0] != expected_rows:
+        raise ValueError(
+            f"Expected YOLOv8 prediction rows 4 + len(class_names) = {expected_rows}, "
+            f"got shape {pred.shape} (verify output is not transposed (1, anchors, 4+nc))."
+        )
     num_anchors = pred.shape[1]
     if num_anchors == 0:
         return []
@@ -233,6 +239,23 @@ def postprocess_per_class_nms(
 
     x_tl = cx - 0.5 * w
     y_tl = cy - 0.5 * h
+    with np.errstate(over="ignore"):
+        finite_boxes = (
+            np.isfinite(x_tl)
+            & np.isfinite(y_tl)
+            & np.isfinite(x_tl + w)
+            & np.isfinite(y_tl + h)
+        )
+    if not np.any(finite_boxes):
+        return []
+    x_tl, y_tl, w, h = (
+        x_tl[finite_boxes],
+        y_tl[finite_boxes],
+        w[finite_boxes],
+        h[finite_boxes],
+    )
+    scores = scores[finite_boxes]
+    cls_ids = cls_ids[finite_boxes]
     boxes_xywh = np.column_stack((x_tl, y_tl, w, h))
 
     nms_indices = cv2.dnn.NMSBoxesBatched(

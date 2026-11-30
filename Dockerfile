@@ -3,7 +3,8 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    EDGEVISION_MODEL_PATH=/app/models/yolov8n_int8_static.onnx
+    EDGEVISION_MODEL_PATH=/app/models/yolov8n_int8_static.onnx \
+    EDGEVISION_DISABLE_DOCS=1
 
 RUN apt-get update && (apt-get install -y --no-install-recommends libglib2.0-0t64 libgomp1 \
         || apt-get install -y --no-install-recommends libglib2.0-0 libgomp1) \
@@ -20,6 +21,7 @@ RUN groupadd --gid 10001 edgevision \
     && chown -R edgevision:edgevision /app
 
 COPY --chown=edgevision:edgevision src/ /app/src/
+RUN chmod -R a-w /app/src
 
 USER edgevision
 
@@ -28,4 +30,4 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3)"
 
-CMD ["uvicorn", "src.app:app", "--host", "0.0.0.0", "--port", "8000", "--no-server-header", "--limit-concurrency", "32", "--timeout-keep-alive", "5"]
+CMD ["uvicorn", "src.app:app", "--host", "0.0.0.0", "--port", "8000", "--no-server-header", "--timeout-keep-alive", "5"]

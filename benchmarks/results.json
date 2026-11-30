@@ -1,6 +1,6 @@
 {
   "environment": {
-    "timestamp_utc": "2026-11-30T02:47:51.107340+00:00",
+    "timestamp_utc": "2026-11-30T15:08:06.253665+00:00",
     "os": "Windows 11 (10.0.26300)",
     "cpu": "Intel64 Family 6 Model 170 Stepping 4, GenuineIntel",
     "logical_cores": 18,
@@ -10,14 +10,16 @@
     "onnx_version": "1.23.2",
     "opencv_version": "5.1.0",
     "numpy_version": "2.5.3",
-    "peak_rss_mb": 1532.57
+    "peak_rss_mb": 1601.93
   },
   "provenance": {
-    "git_commit": "d2a830fa181db05a722db60d97b8c4415325eabb",
+    "git_commit": "f01c9a0ce0d5bbd0cc80f06b9b4944fad38a225a",
     "fp32_sha256": "c7b6ac635af246e630ae931aa64458fab1eed000c94fe68bdc949e418092b3a5",
     "int8_sha256": "95afd3b0760a842912e03a5dc39c132592e69c6937893712ee1b344e1a733325",
     "manifest_path": "models/yolov8n_int8_static.manifest.json",
-    "manifest_verified": true
+    "manifest_verified": true,
+    "calib_method": "minmax",
+    "calib_sha256": "acf463d65966d16da6492dd1d37775e059ea80ab87ce9abaafc6f47d9bf32ef1"
   },
   "config": {
     "weights": "yolov8n.pt",
@@ -32,7 +34,7 @@
     "warmup_iterations": 10,
     "trials": 5,
     "seed": 42,
-    "preprocess_mean_ms": 2.806,
+    "preprocess_mean_ms": 3.379,
     "trial_backend_orders": [
       [
         "ONNX Static INT8",
@@ -59,10 +61,16 @@
         "ONNX Static INT8",
         "ONNX FP32"
       ]
-    ]
+    ],
+    "openvino": {
+      "enabled": false,
+      "status": "skipped (not installed)"
+    }
   },
   "dataset": {
     "name": "COCO128 (Ultralytics train2017 128-image smoke subset)",
+    "short_label": "COCO128 [64:]",
+    "source": "coco128",
     "total_dataset_images": 128,
     "disjoint_split": true,
     "calibration_images": 64,
@@ -77,6 +85,8 @@
   },
   "graph_verification": {
     "pytorch_fp32_dtype": "torch.float32",
+    "pytorch_fp32_param_mb": 12.02,
+    "pytorch_checkpoint_disk_mb": 6.25,
     "onnx_fp32": {
       "opset": 17,
       "total_nodes": 407,
@@ -100,21 +110,22 @@
   },
   "backends": {
     "PyTorch FP32": {
-      "model_size_mb": 6.25,
-      "rss_delta_mb": 24.18,
-      "mean_ms": 52.15,
-      "std_ms": 8.33,
-      "trial_mean_std_ms": 2.91,
-      "median_ms": 50.8,
-      "p95_ms": 67.21,
-      "fps": 19.18,
+      "model_size_mb": 12.02,
+      "isolated_peak_rss_mb": 367.77,
+      "rss_delta_mb": 12.17,
+      "mean_ms": 61.96,
+      "std_ms": 11.08,
+      "trial_mean_std_ms": 4.08,
+      "median_ms": 59.83,
+      "p95_ms": 78.14,
+      "fps": 16.14,
       "speedup_vs_pytorch_fp32": 1.0,
       "trial_means_ms": [
-        48.17,
-        54.56,
-        51.0,
-        51.63,
-        55.39
+        56.67,
+        64.46,
+        58.52,
+        65.78,
+        64.39
       ],
       "map50": 0.6096,
       "map50_95": 0.4613,
@@ -131,7 +142,7 @@
         "f1_at_op": 0.6254,
         "nms_iou_thres": 0.45
       },
-      "postprocess_mean_ms": 3.346,
+      "postprocess_mean_ms": 3.444,
       "per_class_ap": [
         {
           "class_id": 0,
@@ -589,24 +600,26 @@
           "ap50": 1.0,
           "ap50_95": 0.6106
         }
-      ]
+      ],
+      "checkpoint_disk_mb": 6.25
     },
     "ONNX FP32": {
       "model_size_mb": 12.24,
-      "rss_delta_mb": 24.16,
-      "mean_ms": 32.75,
-      "std_ms": 3.08,
-      "trial_mean_std_ms": 1.03,
-      "median_ms": 32.13,
-      "p95_ms": 40.17,
-      "fps": 30.53,
-      "speedup_vs_pytorch_fp32": 1.59,
+      "isolated_peak_rss_mb": 355.3,
+      "rss_delta_mb": 15.76,
+      "mean_ms": 35.14,
+      "std_ms": 4.02,
+      "trial_mean_std_ms": 2.0,
+      "median_ms": 33.98,
+      "p95_ms": 41.32,
+      "fps": 28.46,
+      "speedup_vs_pytorch_fp32": 1.76,
       "trial_means_ms": [
-        31.33,
-        33.18,
-        32.46,
-        34.14,
-        32.65
+        33.63,
+        38.64,
+        34.84,
+        34.25,
+        34.33
       ],
       "map50": 0.6096,
       "map50_95": 0.4613,
@@ -623,7 +636,7 @@
         "f1_at_op": 0.6254,
         "nms_iou_thres": 0.45
       },
-      "postprocess_mean_ms": 3.343,
+      "postprocess_mean_ms": 3.468,
       "per_class_ap": [
         {
           "class_id": 0,
@@ -1085,20 +1098,21 @@
     },
     "ONNX Static INT8": {
       "model_size_mb": 3.48,
-      "rss_delta_mb": 4.07,
-      "mean_ms": 25.82,
-      "std_ms": 2.19,
-      "trial_mean_std_ms": 0.66,
-      "median_ms": 25.43,
-      "p95_ms": 29.96,
-      "fps": 38.72,
-      "speedup_vs_pytorch_fp32": 2.02,
+      "isolated_peak_rss_mb": 364.38,
+      "rss_delta_mb": 3.46,
+      "mean_ms": 27.42,
+      "std_ms": 2.46,
+      "trial_mean_std_ms": 1.27,
+      "median_ms": 26.89,
+      "p95_ms": 32.18,
+      "fps": 36.47,
+      "speedup_vs_pytorch_fp32": 2.26,
       "trial_means_ms": [
-        24.99,
-        25.69,
-        25.93,
-        25.69,
-        26.82
+        25.76,
+        28.23,
+        26.97,
+        27.08,
+        29.07
       ],
       "map50": 0.6049,
       "map50_95": 0.4599,
@@ -1115,7 +1129,7 @@
         "f1_at_op": 0.6128,
         "nms_iou_thres": 0.45
       },
-      "postprocess_mean_ms": 3.738,
+      "postprocess_mean_ms": 3.846,
       "per_class_ap": [
         {
           "class_id": 0,
@@ -1583,119 +1597,250 @@
     "map50_95_rel_pct": -0.3,
     "precision_diff_pp": -0.29,
     "recall_diff_pp": -0.97,
-    "latency_mean_change_pct": -21.16,
-    "speedup_int8_vs_onnx_fp32": 1.27,
+    "latency_mean_change_pct": -21.97,
+    "speedup_int8_vs_onnx_fp32": 1.28,
     "size_reduction_pct": -71.57,
     "compression_ratio": 3.52
   },
+  "paired_bootstrap": {
+    "n_resamples": 1000,
+    "n_images": 64,
+    "seed": 42,
+    "map50": {
+      "delta_pp": -0.466,
+      "ci95_low_pp": -3.252,
+      "ci95_high_pp": 1.528,
+      "p_value": 0.5235
+    },
+    "map50_95": {
+      "delta_pp": -0.139,
+      "ci95_low_pp": -1.567,
+      "ci95_high_pp": 1.579,
+      "p_value": 0.9391
+    }
+  },
+  "sqnr_sensitivity": {
+    "num_samples": 8,
+    "matched_tensors": 153,
+    "lowest_sqnr_layers": [
+      {
+        "tensor": "/model.21/Slice_output_0",
+        "xmodel_sqnr_db": 9.06,
+        "qdq_sqnr_db": 30.2
+      },
+      {
+        "tensor": "/model.8/Slice_output_0",
+        "xmodel_sqnr_db": 9.12,
+        "qdq_sqnr_db": 32.76
+      },
+      {
+        "tensor": "/model.18/Slice_output_0",
+        "xmodel_sqnr_db": 9.27,
+        "qdq_sqnr_db": 30.57
+      },
+      {
+        "tensor": "/model.6/Slice_output_0",
+        "xmodel_sqnr_db": 9.36,
+        "qdq_sqnr_db": 36.38
+      },
+      {
+        "tensor": "/model.8/cv2/act/Mul_output_0",
+        "xmodel_sqnr_db": 9.67,
+        "qdq_sqnr_db": 30.33
+      },
+      {
+        "tensor": "/model.7/act/Mul_output_0",
+        "xmodel_sqnr_db": 10.0,
+        "qdq_sqnr_db": 29.67
+      },
+      {
+        "tensor": "/model.2/m.0/cv2/conv/Conv_output_0",
+        "xmodel_sqnr_db": 10.36,
+        "qdq_sqnr_db": 29.96
+      },
+      {
+        "tensor": "/model.6/m.0/cv1/act/Mul_output_0",
+        "xmodel_sqnr_db": 10.37,
+        "qdq_sqnr_db": 32.78
+      },
+      {
+        "tensor": "/model.4/Slice_output_0",
+        "xmodel_sqnr_db": 10.65,
+        "qdq_sqnr_db": 36.56
+      },
+      {
+        "tensor": "/model.8/Concat_output_0",
+        "xmodel_sqnr_db": 10.67,
+        "qdq_sqnr_db": 31.46
+      }
+    ]
+  },
+  "quantization_ablation": [
+    {
+      "variant": "Per-Tensor MinMax QDQ",
+      "per_channel": false,
+      "calib_method": "minmax",
+      "quant_format": "qdq",
+      "status": "ok",
+      "model_size_mb": 3.4,
+      "mean_ms": 31.02,
+      "fps": 32.24,
+      "map50": 0.5739,
+      "map50_95": 0.4375,
+      "map50_diff_pp": -3.57,
+      "map50_95_diff_pp": -2.38
+    },
+    {
+      "variant": "Per-Channel MinMax QDQ",
+      "per_channel": true,
+      "calib_method": "minmax",
+      "quant_format": "qdq",
+      "status": "ok",
+      "model_size_mb": 3.48,
+      "mean_ms": 27.42,
+      "fps": 36.47,
+      "map50": 0.6049,
+      "map50_95": 0.4599,
+      "map50_diff_pp": -0.47,
+      "map50_95_diff_pp": -0.14
+    },
+    {
+      "variant": "Per-Channel Entropy QDQ",
+      "per_channel": true,
+      "calib_method": "entropy",
+      "quant_format": "qdq",
+      "status": "ok",
+      "model_size_mb": 3.48,
+      "mean_ms": 36.35,
+      "fps": 27.51,
+      "map50": 0.6049,
+      "map50_95": 0.4599,
+      "map50_diff_pp": -0.47,
+      "map50_95_diff_pp": -0.14
+    },
+    {
+      "variant": "Per-Channel MinMax QOperator",
+      "per_channel": true,
+      "calib_method": "minmax",
+      "quant_format": "qoperator",
+      "status": "ok",
+      "model_size_mb": 3.37,
+      "mean_ms": 30.22,
+      "fps": 33.09,
+      "map50": 0.6107,
+      "map50_95": 0.4592,
+      "map50_diff_pp": 0.11,
+      "map50_95_diff_pp": -0.21
+    }
+  ],
   "dynamic_batching": [
     {
       "batch_size": 1,
       "onnx_fp32": {
         "supported": true,
-        "batch_ms": 36.73,
-        "per_image_ms": 36.73,
-        "fps": 27.23
+        "batch_ms": 28.68,
+        "per_image_ms": 28.68,
+        "fps": 34.87
       },
       "onnx_int8": {
         "supported": true,
-        "batch_ms": 29.04,
-        "per_image_ms": 29.04,
-        "fps": 34.43
+        "batch_ms": 25.01,
+        "per_image_ms": 25.01,
+        "fps": 39.98
       }
     },
     {
       "batch_size": 4,
       "onnx_fp32": {
         "supported": true,
-        "batch_ms": 144.26,
-        "per_image_ms": 36.07,
-        "fps": 27.73
+        "batch_ms": 124.43,
+        "per_image_ms": 31.11,
+        "fps": 32.15
       },
       "onnx_int8": {
         "supported": true,
-        "batch_ms": 137.97,
-        "per_image_ms": 34.49,
-        "fps": 28.99
+        "batch_ms": 109.91,
+        "per_image_ms": 27.48,
+        "fps": 36.39
       }
     },
     {
       "batch_size": 8,
       "onnx_fp32": {
         "supported": true,
-        "batch_ms": 289.76,
-        "per_image_ms": 36.22,
-        "fps": 27.61
+        "batch_ms": 266.79,
+        "per_image_ms": 33.35,
+        "fps": 29.99
       },
       "onnx_int8": {
         "supported": true,
-        "batch_ms": 248.31,
-        "per_image_ms": 31.04,
-        "fps": 32.22
+        "batch_ms": 247.51,
+        "per_image_ms": 30.94,
+        "fps": 32.32
       }
     }
   ],
   "thread_sweep": [
     {
       "threads": 1,
-      "mean_ms": 52.54,
-      "p95_ms": 58.51,
-      "fps": 19.03
+      "mean_ms": 52.79,
+      "p95_ms": 55.9,
+      "fps": 18.94
     },
     {
       "threads": 2,
-      "mean_ms": 34.4,
-      "p95_ms": 38.56,
-      "fps": 29.07
+      "mean_ms": 33.94,
+      "p95_ms": 36.34,
+      "fps": 29.46
     },
     {
       "threads": 4,
-      "mean_ms": 24.87,
-      "p95_ms": 26.51,
-      "fps": 40.21
+      "mean_ms": 24.85,
+      "p95_ms": 27.53,
+      "fps": 40.24
     },
     {
       "threads": 8,
-      "mean_ms": 25.21,
-      "p95_ms": 28.52,
-      "fps": 39.67
+      "mean_ms": 23.64,
+      "p95_ms": 26.67,
+      "fps": 42.3
     }
   ],
   "operator_profile": [
     {
       "op_name": "QLinearConv",
-      "total_ms": 68.81,
-      "mean_ms_per_frame": 11.47,
-      "share_pct": 34.49,
-      "invocations": 378
+      "total_ms": 48.53,
+      "mean_ms_per_frame": 9.71,
+      "share_pct": 30.16,
+      "invocations": 315
     },
     {
       "op_name": "DequantizeLinear",
-      "total_ms": 37.41,
-      "mean_ms_per_frame": 6.24,
-      "share_pct": 18.75,
-      "invocations": 744
-    },
-    {
-      "op_name": "Softmax",
-      "total_ms": 15.7,
-      "mean_ms_per_frame": 2.62,
-      "share_pct": 7.87,
-      "invocations": 6
-    },
-    {
-      "op_name": "Mul",
-      "total_ms": 15.46,
-      "mean_ms_per_frame": 2.58,
-      "share_pct": 7.75,
-      "invocations": 402
+      "total_ms": 33.25,
+      "mean_ms_per_frame": 6.65,
+      "share_pct": 20.66,
+      "invocations": 620
     },
     {
       "op_name": "QuantizeLinear",
-      "total_ms": 14.91,
-      "mean_ms_per_frame": 2.48,
-      "share_pct": 7.47,
-      "invocations": 414
+      "total_ms": 12.71,
+      "mean_ms_per_frame": 2.54,
+      "share_pct": 7.9,
+      "invocations": 345
+    },
+    {
+      "op_name": "Softmax",
+      "total_ms": 12.64,
+      "mean_ms_per_frame": 2.53,
+      "share_pct": 7.86,
+      "invocations": 5
+    },
+    {
+      "op_name": "Mul",
+      "total_ms": 12.6,
+      "mean_ms_per_frame": 2.52,
+      "share_pct": 7.83,
+      "invocations": 335
     }
   ]
 }

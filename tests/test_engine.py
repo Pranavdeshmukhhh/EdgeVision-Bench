@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import inspect
 import json
+import re
 import struct
 import sys
+import threading
 import time
 import types
 import uuid
@@ -14,9 +18,11 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import cv2
+import httpx
 import numpy as np
 import onnx
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from onnx import TensorProto, helper
 from onnxruntime.quantization import QuantFormat
@@ -27,11 +33,24 @@ from benchmarks.generate_visual_diff import (
     compose_side_by_side,
     draw_detections_panel,
 )
+from benchmarks.load_test import (
+    build_arg_parser as load_build_arg_parser,
+)
+from benchmarks.load_test import (
+    render_load_test_markdown,
+    summarize_latencies,
+)
 from benchmarks.run_edge_bench import (
+    aggregate_ort_profile_events,
+    detect_openvino_backend,
     get_process_rss_mb,
+    load_coco_val2017_ground_truth,
+    paired_bootstrap_coco_eval_imgs,
+    paired_bootstrap_from_per_image_matches,
     render_pareto_svg,
     render_results_markdown,
     run_benchmark,
+    select_stratified_val2017_ids,
     split_coco128_image_paths,
     verify_onnx_fp32_graph,
     verify_onnx_int8_graph,
@@ -50,9 +69,12 @@ from src.app import (
     MAX_IMAGE_PIXELS,
     MAX_SINGLE_CONTENT_LENGTH,
     MAX_UPLOAD_BYTES,
+    MICROBATCH_ENV_VAR,
     MODEL_PATH_ENV_VAR,
+    DynamicBatcher,
     InMemoryRateLimiter,
     ONNXVisionEngine,
+    PrometheusMetrics,
     RateLimiter,
     _EarlyContentLengthGuardMiddleware,
     _inspect_image_dimensions,
@@ -62,6 +84,7 @@ from src.app import (
 )
 from src.export_onnx import (
     LetterboxCalibrationDataReader,
+    analyze_layer_sqnr_sensitivity,
     build_arg_parser,
     collect_calibration_images,
     derive_export_paths,
@@ -309,7 +332,9 @@ def test_postprocess_filters_nan_inf_and_empty_cases() -> None:
     single_cls = np.zeros((1, 5, 2), dtype=np.float32)
     single_cls[0, :4, 0] = [50.0, 50.0, 20.0, 20.0]
     single_cls[0, 4, 0] = 0.8
-    dets_single = postprocess_per_class_nms(single_cls, multi_label=False)
+    dets_single = postprocess_per_class_nms(
+        single_cls, class_names=("person",), multi_label=False
+    )
     assert len(dets_single) == 1
 
 
@@ -525,7 +550,7 @@ def test_upload_size_limit_413_and_invalid_image_400(
     assert len(big_dim_png) < MAX_UPLOAD_BYTES
     resp_dim = client.post("/detect", files={"file": ("bomb.png", big_dim_png, "image/png")})
     assert resp_dim.status_code == 413
-    assert MAX_IMAGE_PIXELS == 33_554_432
+    assert MAX_IMAGE_PIXELS == 16_777_216
 
 
 def test_early_content_length_precheck_413(deterministic_onnx_path: Path) -> None:
@@ -1130,10 +1155,13 @@ def test_interactive_demo_route_and_scoped_csp(
     demo_resp = client.get("/demo")
     assert demo_resp.status_code == 200
     assert demo_resp.headers["content-type"].startswith("text/html")
-    assert (
-        demo_resp.headers["content-security-policy"]
-        == "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' blob: data:"
-    )
+    csp = demo_resp.headers["content-security-policy"]
+    assert "'unsafe-inline'" not in csp
+    assert "default-src 'self'" in csp
+    assert "script-src 'sha256-" in csp
+    assert "style-src 'sha256-" in csp
+    assert "img-src 'self' blob: data:" in csp
+    assert "connect-src 'self'" in csp
     assert demo_resp.headers["x-content-type-options"] == "nosniff"
     assert demo_resp.headers["x-frame-options"] == "DENY"
     assert demo_resp.headers["cache-control"] == "no-store"
@@ -1491,7 +1519,7 @@ def test_aggregate_batch_pixel_budget_413_before_imdecode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Aggregate batch pixels exceeding MAX_BATCH_IMAGE_PIXELS return 413 pre-cv2.imdecode."""
-    assert MAX_BATCH_IMAGE_PIXELS == 67_108_864
+    assert MAX_BATCH_IMAGE_PIXELS == 33_554_432
     monkeypatch.setattr("src.app.MAX_IMAGE_PIXELS", 5_000)
     monkeypatch.setattr("src.app.MAX_BATCH_IMAGE_PIXELS", 2_000)
 
@@ -1609,3 +1637,512 @@ def test_manifest_fp32_sha256_mismatch_samples_fed_and_per_channel_verify(
         )
         is None
     )
+
+
+def test_lazy_autoload_warms_engine_and_readyz_returns_200(
+    tmp_path: Path,
+    deterministic_onnx_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lazy _try_autoload() must warm the engine under lock so /readyz never stays 503."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(MODEL_PATH_ENV_VAR, str(deterministic_onnx_path))
+
+    lazy_app = create_app(model_path=None)
+    client = TestClient(lazy_app)
+    r_ready = client.get("/readyz")
+    assert r_ready.status_code == 200
+    assert r_ready.json()["model_loaded"] is True
+    engine = lazy_app.state.engine_state["engine"]
+    assert engine is not None and engine.is_warmed is True
+
+
+def test_postprocess_rejects_transposed_output_and_float32_overflow() -> None:
+    """Reject transposed (1, 8400, 84) tensors and filter float32 xywh->x1y1 overflow."""
+    transposed = np.zeros((1, 8400, 84), dtype=np.float32)
+    with pytest.raises(ValueError, match="Expected YOLOv8 prediction rows"):
+        postprocess_per_class_nms(transposed)
+
+    overflow = np.zeros((1, 84, 2), dtype=np.float32)
+    overflow[0, :4, 0] = [3e38, 3e38, 3e38, 3e38]
+    overflow[0, 4, 0] = 0.9
+    assert postprocess_per_class_nms(overflow, conf_thres=0.25, iou_thres=0.45) == []
+
+    # Same single anchor having two high-scoring classes -> multi_label=False keeps top class only
+    dual_cls = np.zeros((1, 84, 1), dtype=np.float32)
+    dual_cls[0, :4, 0] = [100.0, 100.0, 40.0, 40.0]
+    dual_cls[0, 4 + 0, 0] = 0.91
+    dual_cls[0, 4 + 1, 0] = 0.85
+    kept = postprocess_per_class_nms(dual_cls, multi_label=False)
+    assert len(kept) == 1 and kept[0].class_id == 0
+
+
+def test_demo_csp_sha256_hashes_match_actual_blocks(
+    deterministic_onnx_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify /demo CSP uses exact SHA-256 hashes of <style>/<script> blocks and probes /readyz."""
+    monkeypatch.delenv(DISABLE_DOCS_ENV_VAR, raising=False)
+    demo_html = Path("src/static/demo.html").read_text(encoding="utf-8")
+    assert 'style="' not in demo_html
+    assert 'fetch("/readyz")' in demo_html
+
+    style_blocks = re.findall(r"<style>(.*?)</style>", demo_html, re.DOTALL | re.IGNORECASE)
+    script_blocks = re.findall(r"<script>(.*?)</script>", demo_html, re.DOTALL | re.IGNORECASE)
+    assert style_blocks and script_blocks
+    expected_style_hash = base64.b64encode(hashlib.sha256(style_blocks[0].encode("utf-8")).digest()).decode("ascii")
+    expected_script_hash = base64.b64encode(hashlib.sha256(script_blocks[0].encode("utf-8")).digest()).decode("ascii")
+
+    client = TestClient(create_app(model_path=deterministic_onnx_path))
+    csp = client.get("/demo").headers["content-security-policy"]
+    assert f"script-src 'sha256-{expected_script_hash}'" in csp
+    assert f"style-src 'sha256-{expected_style_hash}'" in csp
+
+
+def test_stage1_rate_limit_msg_metrics_trailing_slash_and_response_started_reraise(
+    deterministic_onnx_path: Path,
+    sample_jpg_bytes: bytes,
+) -> None:
+    """Verify dynamic 429 detail, trailing-slash Prometheus path, label escaping, and 500 re-raise."""
+    limiter = InMemoryRateLimiter(max_requests=2, window_seconds=30.0)
+    app = create_app(model_path=deterministic_onnx_path, rate_limiter=limiter)
+    client = TestClient(app)
+
+    assert client.get("/health/").status_code == 200
+    for _ in range(2):
+        assert client.post("/detect", files={"file": ("f.jpg", sample_jpg_bytes, "image/jpeg")}).status_code == 200
+    r_429 = client.post("/detect", files={"file": ("f.jpg", sample_jpg_bytes, "image/jpeg")})
+    assert r_429.status_code == 429
+    assert "2 requests per 30s" in r_429.json()["detail"]
+
+    metrics_text = app.state.metrics.render_prometheus()
+    assert 'edgevision_requests_total{path="/health",status="200"} 1' in metrics_text
+    assert PrometheusMetrics._esc('bad\r\n\t\x00"\\val') == 'bad\\"\\\\val'
+
+    # If an ASGI endpoint starts sending response headers then raises, middleware must re-raise
+    async def _partial_stream_crash() -> None:
+        async def _inner_app(scope: object, receive: object, send: object) -> None:
+            await send({"type": "http.response.start", "status": 200, "headers": []})  # type: ignore[misc]
+            raise RuntimeError("mid-stream failure")
+
+        from src.app import _SecurityAndCorrelationMiddleware
+
+        mw = _SecurityAndCorrelationMiddleware(_inner_app, PrometheusMetrics())
+        scope = {"type": "http", "path": "/health", "headers": []}
+
+        async def _noop_receive() -> dict[str, object]:
+            return {"type": "http.request", "body": b""}
+
+        async def _noop_send(_msg: object) -> None:
+            return None
+
+        await mw(scope, _noop_receive, _noop_send)
+
+    with pytest.raises(RuntimeError, match="mid-stream failure"):
+        asyncio.run(_partial_stream_crash())
+
+
+def test_prometheus_histograms_cumulative_buckets_and_in_flight_gauge(
+    deterministic_onnx_path: Path,
+    sample_jpg_bytes: bytes,
+) -> None:
+    """Verify cumulative histogram buckets, +Inf == _count, bounded request paths, and in-flight gauge."""
+    app = create_app(model_path=deterministic_onnx_path)
+    client = TestClient(app)
+
+    assert client.get("/health").status_code == 200
+    assert client.post("/detect", files={"file": ("f.jpg", sample_jpg_bytes, "image/jpeg")}).status_code == 200
+    assert (
+        client.post(
+            "/detect/batch",
+            files=[("files", (f"b_{i}.jpg", sample_jpg_bytes, "image/jpeg")) for i in range(2)],
+        ).status_code
+        == 200
+    )
+    assert client.get("/does-not-exist-random-route").status_code == 404
+
+    metrics_text = client.get("/metrics").text
+    assert "# TYPE edgevision_in_flight_requests gauge" in metrics_text
+    # The /metrics scrape request itself is 1 request in flight while rendering; idle drops to 0.
+    assert "edgevision_in_flight_requests 1" in metrics_text
+    assert "edgevision_in_flight_requests 0" in app.state.metrics.render_prometheus()
+    assert "# TYPE edgevision_inference_duration_seconds histogram" in metrics_text
+    assert "# TYPE edgevision_request_duration_seconds histogram" in metrics_text
+
+    inf_buckets = [
+        int(m.group(2))
+        for m in re.finditer(
+            r'edgevision_inference_duration_seconds_bucket\{model="det_yolo\.onnx",le="([^"]+)"\} (\d+)',
+            metrics_text,
+        )
+    ]
+    assert len(inf_buckets) == 11
+    assert inf_buckets == sorted(inf_buckets)
+    assert inf_buckets[-1] == 2
+    assert 'edgevision_inference_duration_seconds_count{model="det_yolo.onnx"} 2' in metrics_text
+
+    req_match = re.search(
+        r'edgevision_request_duration_seconds_count\{path="__unmatched__"\} (\d+)',
+        metrics_text,
+    )
+    assert req_match is not None and int(req_match.group(1)) == 1
+    assert 'edgevision_request_duration_seconds_bucket{path="/detect",le="+Inf"} 1' in metrics_text
+
+
+def test_dynamic_batcher_microbatching_per_item_thresholds_and_queue_full_503(
+    tmp_path: Path,
+    sample_jpg_bytes: bytes,
+    rng: np.random.Generator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """EDGEVISION_MICROBATCH=1 coalesces concurrent /detect calls, keeps per-item thresholds, and 503s when full."""
+    dyn_onnx = _build_deterministic_yolo_onnx(tmp_path / "dyn_yolo.onnx", dynamic_batch=True)
+    monkeypatch.setenv(MICROBATCH_ENV_VAR, "1")
+    app = create_app(model_path=dyn_onnx)
+
+    detect_route = next(r for r in app.routes if getattr(r, "path", None) == "/detect")
+    assert inspect.iscoroutinefunction(detect_route.endpoint)
+
+    engine = app.state.engine_state["engine"]
+    assert engine is not None
+    orig_run = engine.session.run
+    observed_batches: list[int] = []
+
+    def _spy_run(output_names: object, input_feed: dict[str, np.ndarray]) -> object:
+        arr = next(iter(input_feed.values()))
+        observed_batches.append(int(arr.shape[0]))
+        return orig_run(output_names, input_feed)
+
+    engine.session.run = _spy_run  # type: ignore[method-assign]
+
+    async def _run_concurrent_detect() -> list[httpx.Response]:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+                return list(
+                    await asyncio.gather(
+                        ac.post(
+                            "/detect?conf_thres=0.25",
+                            files={"file": ("a.jpg", sample_jpg_bytes, "image/jpeg")},
+                        ),
+                        ac.post(
+                            "/detect?conf_thres=0.90",
+                            files={"file": ("b.jpg", sample_jpg_bytes, "image/jpeg")},
+                        ),
+                        ac.post(
+                            "/detect?conf_thres=0.25",
+                            files={"file": ("c.jpg", sample_jpg_bytes, "image/jpeg")},
+                        ),
+                        ac.post(
+                            "/detect?conf_thres=0.90",
+                            files={"file": ("d.jpg", sample_jpg_bytes, "image/jpeg")},
+                        ),
+                    )
+                )
+
+    responses = asyncio.run(_run_concurrent_detect())
+    assert all(r.status_code == 200 for r in responses)
+    assert responses[0].json()["count"] == 2
+    assert responses[1].json()["count"] == 1
+    assert responses[2].json()["count"] == 2
+    assert responses[3].json()["count"] == 1
+    assert any(batch_n >= 2 for batch_n in observed_batches)
+
+    # Bounded queue capacity (maxsize=1) must fail fast with HTTP 503 and increment rejection metric
+    frame = rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8)
+    metrics = PrometheusMetrics()
+    entered_worker = threading.Event()
+    release_worker = threading.Event()
+
+    class _BlockingEngine:
+        model_name = "blocking.onnx"
+
+        def predict_batch_bgr_per_item(
+            self,
+            images_bgr: list[np.ndarray],
+            conf_thresholds: list[float],
+            iou_thresholds: list[float],
+        ) -> dict[str, object]:
+            entered_worker.set()
+            release_worker.wait(timeout=5.0)
+            return {
+                "items": [
+                    {
+                        "model": "blocking.onnx",
+                        "image_shape": [64, 64],
+                        "count": 0,
+                        "detections": [],
+                        "preprocess_ms": 0.1,
+                        "queue_wait_ms": 0.1,
+                        "inference_ms": 0.2,
+                        "postprocess_ms": 0.1,
+                        "total_ms": 0.5,
+                    }
+                    for _ in images_bgr
+                ]
+            }
+
+    async def _run_queue_full() -> None:
+        batcher = DynamicBatcher(
+            lambda: _BlockingEngine(),  # type: ignore[arg-type,return-value]
+            max_queue_size=1,
+            max_batch_size=1,
+            max_wait_ms=1.0,
+            metrics=metrics,
+        )
+        batcher.start()
+        t1 = asyncio.create_task(batcher.submit(frame, 0.25, 0.45))
+        while not entered_worker.is_set():
+            await asyncio.sleep(0.005)
+        t2 = asyncio.create_task(batcher.submit(frame, 0.25, 0.45))
+        await asyncio.sleep(0.005)
+        with pytest.raises(HTTPException) as exc_info:
+            await batcher.submit(frame, 0.25, 0.45)
+        assert exc_info.value.status_code == 503
+        assert 'edgevision_rejected_total{reason="queue_full"} 1' in metrics.render_prometheus()
+        release_worker.set()
+        await asyncio.gather(t1, t2)
+        await batcher.stop()
+
+    asyncio.run(_run_queue_full())
+
+
+def test_load_test_summary_and_arg_parser() -> None:
+    """Verify HTTP concurrency load tester percentile math, Markdown formatter, and CLI defaults."""
+    row = summarize_latencies(
+        concurrency=8,
+        latencies_ms=[10.0, 20.0, 30.0, 40.0, 50.0],
+        elapsed_s=0.5,
+        errors=1,
+        peak_rss_mb=142.5,
+    )
+    assert row == {
+        "concurrency": 8,
+        "requests": 6,
+        "succeeded": 5,
+        "errors": 1,
+        "elapsed_s": 0.5,
+        "rps": 10.0,
+        "p50_ms": 30.0,
+        "p95_ms": 48.0,
+        "p99_ms": 49.6,
+        "peak_rss_mb": 142.5,
+    }
+    md = render_load_test_markdown([row], model_name="yolov8n_int8_static.onnx", microbatch=True)
+    assert "EDGEVISION_MICROBATCH=1" in md
+    assert "| 8 | 6 | 1 | 10.00 | 30.00 | 48.00 | 49.60 | 142.50 |" in md
+
+    parsed = load_build_arg_parser().parse_args([])
+    assert parsed.concurrency == [1, 2, 4, 8, 16]
+    assert parsed.microbatch is False
+
+
+def test_sqnr_sensitivity_and_manifest_calib_sha256_verification(
+    tmp_path: Path,
+    rng: np.random.Generator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify qdq_loss_debug SQNR analyzer plus calib_method & calib_sha256 manifest enforcement."""
+    calib_dir = tmp_path / "sqnr_calib"
+    calib_dir.mkdir()
+    calib_imgs: list[Path] = []
+    for i in range(32):
+        p = calib_dir / f"s_{i:02d}.jpg"
+        cv2.imwrite(str(p), rng.integers(0, 256, size=(32, 32, 3), dtype=np.uint8))
+        calib_imgs.append(p)
+
+    out_dir = tmp_path / "sqnr_out"
+
+    def _fake_export_fp32(
+        weights: str | Path,
+        fp32_output_path: Path,
+        imgsz: int = 32,
+        opset: int = 17,
+        dynamic: bool = True,
+    ) -> Path:
+        return _build_quantizable_conv_onnx(fp32_output_path, imgsz=imgsz)
+
+    monkeypatch.setattr("src.export_onnx.export_fp32_onnx", _fake_export_fp32)
+    rc = export_onnx.main([
+        "--weights", "yolov8s.pt",
+        "--calib-dir", str(calib_dir),
+        "--output-dir", str(out_dir),
+        "--imgsz", "32",
+        "--num-calib", "32",
+        "--calib-method", "minmax",
+    ])
+    assert rc == 0
+
+    fp32_path = out_dir / "yolov8s_fp32.onnx"
+    int8_path = out_dir / "yolov8s_int8_static.onnx"
+
+    sqnr_report = analyze_layer_sqnr_sensitivity(
+        fp32_path, int8_path, calib_imgs[:3], imgsz=32, max_samples=3, top_k=5
+    )
+    assert sqnr_report["num_samples"] == 3
+    assert sqnr_report["matched_tensors"] >= 1
+    assert len(sqnr_report["lowest_sqnr_layers"]) >= 1
+    top_layer = sqnr_report["lowest_sqnr_layers"][0]
+    assert np.isfinite(top_layer["xmodel_sqnr_db"]) and np.isfinite(top_layer["qdq_sqnr_db"])
+
+    # Valid manifest passes with calib_method + calib_images hash check
+    assert (
+        verify_quant_manifest(
+            int8_path,
+            fp32_path=fp32_path,
+            num_calib=32,
+            per_channel=True,
+            quant_format="qdq",
+            calib_method="minmax",
+            calib_images=calib_imgs,
+        )
+        is not None
+    )
+    # Wrong calib_method fails verification
+    assert (
+        verify_quant_manifest(
+            int8_path,
+            fp32_path=fp32_path,
+            num_calib=32,
+            per_channel=True,
+            quant_format="qdq",
+            calib_method="entropy",
+            calib_images=calib_imgs,
+        )
+        is None
+    )
+    # Tampering a calibration image invalidates calib_sha256 check
+    cv2.imwrite(str(calib_imgs[0]), np.zeros((32, 32, 3), dtype=np.uint8))
+    assert (
+        verify_quant_manifest(
+            int8_path,
+            fp32_path=fp32_path,
+            num_calib=32,
+            per_channel=True,
+            quant_format="qdq",
+            calib_method="minmax",
+            calib_images=calib_imgs,
+        )
+        is None
+    )
+
+
+def test_paired_bootstrap_ci_and_val2017_stratified_loader(tmp_path: Path) -> None:
+    """Verify vectorized 1000-resample paired bootstrap CI + p-value and stratified val2017 loader."""
+    # Identical models -> zero delta, zero CI width, p=1.0
+    perfect_tp = np.ones((1, 10), dtype=bool)
+    missed_tp = np.zeros((1, 10), dtype=bool)
+    base_matches = [
+        {
+            "tp": perfect_tp.copy(),
+            "conf": np.array([0.9], dtype=np.float32),
+            "pred_cls": np.array([0], dtype=np.int64),
+            "target_cls": np.array([0], dtype=np.int64),
+        }
+        for _ in range(20)
+    ]
+    same_boot = paired_bootstrap_from_per_image_matches(base_matches, base_matches, n_resamples=200, seed=7)
+    assert same_boot["map50"]["delta_pp"] == 0.0
+    assert same_boot["map50"]["ci95_low_pp"] == 0.0 and same_boot["map50"]["ci95_high_pp"] == 0.0
+    assert same_boot["map50"]["p_value"] == 1.0
+
+    # Degraded candidate (misses half of images) -> strictly negative CI and significant p-value
+    degraded_matches = [
+        {
+            "tp": (missed_tp if i % 2 == 0 else perfect_tp).copy(),
+            "conf": np.array([0.9], dtype=np.float32),
+            "pred_cls": np.array([0], dtype=np.int64),
+            "target_cls": np.array([0], dtype=np.int64),
+        }
+        for i in range(20)
+    ]
+    deg_boot = paired_bootstrap_from_per_image_matches(base_matches, degraded_matches, n_resamples=200, seed=7)
+    assert deg_boot["map50"]["delta_pp"] < -20.0
+    assert deg_boot["map50"]["ci95_high_pp"] < 0.0
+    assert deg_boot["map50"]["p_value"] < 0.05
+
+    # Cached pycocotools COCOeval.evalImgs bootstrap path
+    eval_base = [
+        {"image_id": 100 + i, "gtIgnore": [False], "dtScores": [0.9], "dtMatches": np.ones((10, 1)), "dtIgnore": np.zeros((10, 1), dtype=bool)}
+        for i in range(10)
+    ]
+    eval_cand = [
+        {"image_id": 100 + i, "gtIgnore": [False], "dtScores": [0.9], "dtMatches": (np.zeros((10, 1)) if i < 6 else np.ones((10, 1))), "dtIgnore": np.zeros((10, 1), dtype=bool)}
+        for i in range(10)
+    ]
+    coco_boot = paired_bootstrap_coco_eval_imgs(
+        eval_base, eval_cand, img_ids=[100 + i for i in range(10)], cat_ids=[1], n_resamples=200, seed=11
+    )
+    assert coco_boot["map50"]["delta_pp"] < -40.0
+    assert coco_boot["map50_95"]["p_value"] < 0.05
+
+    # Stratified val2017 selection + COCO91 -> COCO80 loading
+    val_dir = tmp_path / "val2017"
+    val_dir.mkdir()
+    images_meta = []
+    anns_meta = []
+    for i in range(1, 7):
+        fname = f"{i:012d}.jpg"
+        cv2.imwrite(str(val_dir / fname), np.zeros((64, 64, 3), dtype=np.uint8))
+        images_meta.append({"id": i, "file_name": fname, "width": 64, "height": 64})
+        cat_id = 1 if i <= 5 else 2  # Rare class 2 ("bicycle") appears only in image 6
+        anns_meta.append({"id": i, "image_id": i, "category_id": cat_id, "bbox": [4, 4, 20, 20], "iscrowd": 0})
+    coco_json = {"images": images_meta, "annotations": anns_meta}
+    chosen_ids = select_stratified_val2017_ids(coco_json, num_images=2, seed=42)
+    assert len(chosen_ids) == 2 and 6 in chosen_ids  # Rarest category preserved!
+
+    ann_file = tmp_path / "instances_val2017.json"
+    ann_file.write_text(json.dumps(coco_json), encoding="utf-8")
+    gt_imgs, info = load_coco_val2017_ground_truth(val_dir, ann_file, num_images=2, seed=42)
+    assert info["source"] == "val2017"
+    assert any(1 in g.classes.tolist() for g in gt_imgs)  # category_id=2 mapped cleanly to YOLO class 1
+
+
+def test_ort_profiler_cold_frame_exclusion_openvino_detect_and_pareto_svg_labels() -> None:
+    """Verify cold warmup exclusion in ORT profiler, OpenVINO probe safety, and non-colliding SVG labels."""
+    raw_events = [
+        {"cat": "Session", "name": "model_run", "ts": 100.0, "dur": 5000.0},
+        {"cat": "Node", "name": "cold_conv", "ts": 120.0, "dur": 4000.0, "args": {"op_name": "ColdOp"}},
+        {"cat": "Session", "name": "model_run", "ts": 6000.0, "dur": 1200.0},
+        {"cat": "Node", "name": "warm_conv_1", "ts": 6100.0, "dur": 1000.0, "args": {"op_name": "Conv"}},
+        {"cat": "Session", "name": "model_run", "ts": 8000.0, "dur": 1200.0},
+        {"cat": "Node", "name": "warm_conv_2", "ts": 8100.0, "dur": 1000.0, "args": {"op_name": "Conv"}},
+    ]
+    rows = aggregate_ort_profile_events(raw_events, profiled_frames=2, top_k=5)
+    assert [r["op_name"] for r in rows] == ["Conv"]
+    assert rows[0]["total_ms"] == 2.0
+    assert rows[0]["mean_ms_per_frame"] == 1.0  # Divided by 2 warm frames, NOT 3!
+
+    ov_status = detect_openvino_backend()
+    assert ov_status in {None, "ort_openvino", "native_openvino"}
+
+    same_score_backend = {
+        "model_size_mb": 12.24,
+        "fps": 14.0,
+        "map50": 0.75,
+        "isolated_peak_rss_mb": 300.0,
+    }
+    svg = render_pareto_svg({
+        "config": {"weights": "yolov8n.pt", "imgsz": 640, "per_channel": True},
+        "dataset": {
+            "short_label": "COCO128 [64:]",
+            "calibration_slice": "[:64]",
+            "calibration_images": 64,
+            "evaluation_slice": "[64:]",
+            "images_evaluated": 64,
+        },
+        "backends": {
+            "PyTorch FP32": dict(same_score_backend, model_size_mb=12.04, fps=13.5),
+            "ONNX FP32": dict(same_score_backend, fps=14.1),
+            "ONNX Static INT8": dict(same_score_backend, model_size_mb=3.48, fps=23.0, map50=0.73),
+        },
+    })
+    assert "Speed vs Accuracy Trade-Off" in svg
+    root = ET.fromstring(svg)
+    label_y: dict[str, float] = {}
+    for elem in root.iter():
+        if elem.tag.endswith("text") and elem.text in {"PyTorch FP32", "ONNX FP32", "ONNX Static INT8"}:
+            label_y[elem.text] = float(elem.attrib["y"])
+    assert len(label_y) == 3
+    assert abs(label_y["PyTorch FP32"] - label_y["ONNX FP32"]) >= 28.0
+

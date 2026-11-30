@@ -298,6 +298,7 @@
     }
 
     .seg {
+      width: 0;
       height: 100%;
       transition: width var(--transition);
     }
@@ -305,6 +306,10 @@
     .seg.pre { background: var(--seg-pre); }
     .seg.inf { background: var(--seg-inf); }
     .seg.post { background: var(--seg-post); }
+
+    .swatch-pre { background: var(--seg-pre); }
+    .swatch-inf { background: var(--seg-inf); }
+    .swatch-post { background: var(--seg-post); }
 
     .legend {
       display: flex;
@@ -371,7 +376,7 @@
       </div>
       <div class="status-pill" id="healthPill">
         <span class="status-dot" id="healthDot"></span>
-        <span id="healthText">Checking /health...</span>
+        <span id="healthText">Checking /readyz...</span>
       </div>
     </header>
 
@@ -422,14 +427,14 @@
             <span class="mono-val" id="requestIdText">request_id: —</span>
           </div>
           <div class="latency-bar" aria-label="Stage Latency Breakdown">
-            <div class="seg pre" id="segPre" style="width: 0%"></div>
-            <div class="seg inf" id="segInf" style="width: 0%"></div>
-            <div class="seg post" id="segPost" style="width: 0%"></div>
+            <div class="seg pre" id="segPre"></div>
+            <div class="seg inf" id="segInf"></div>
+            <div class="seg post" id="segPost"></div>
           </div>
           <div class="legend">
-            <span class="legend-item"><span class="swatch" style="background: var(--seg-pre)"></span><span id="preText">preprocess_ms: —</span></span>
-            <span class="legend-item"><span class="swatch" style="background: var(--seg-inf)"></span><span id="infText">inference_ms: —</span></span>
-            <span class="legend-item"><span class="swatch" style="background: var(--seg-post)"></span><span id="postText">postprocess_ms: —</span></span>
+            <span class="legend-item"><span class="swatch swatch-pre"></span><span id="preText">preprocess_ms: —</span></span>
+            <span class="legend-item"><span class="swatch swatch-inf"></span><span id="infText">inference_ms: —</span></span>
+            <span class="legend-item"><span class="swatch swatch-post"></span><span id="postText">postprocess_ms: —</span></span>
             <span class="legend-item"><span id="totalText">total_ms: —</span></span>
           </div>
         </div>
@@ -680,20 +685,18 @@
       });
       runBtn.addEventListener("click", runInference);
 
-      fetch("/health")
-        .then((r) => r.json())
-        .then((h) => {
-          if (h.model_loaded) {
-            healthDot.classList.add("ready");
-            healthText.textContent = `${h.model} (ready)`;
-          } else {
-            healthDot.classList.add("warn");
-            healthText.textContent = "No model loaded";
+      fetch("/readyz")
+        .then(async (r) => {
+          const payload = await r.json().catch(() => ({}));
+          if (!r.ok || !payload.model_loaded) {
+            throw new Error(payload.detail || "Model not ready");
           }
+          healthDot.classList.add("ready");
+          healthText.textContent = `${payload.model} (ready)`;
         })
-        .catch(() => {
+        .catch((err) => {
           healthDot.classList.add("warn");
-          healthText.textContent = "/health unavailable";
+          healthText.textContent = err && err.message ? err.message : "/readyz unavailable";
         });
     })();
   </script>
