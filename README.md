@@ -2,45 +2,52 @@
 
 [![CI](https://github.com/Pranavdeshmukhhh/EdgeVision-Bench/actions/workflows/ci.yml/badge.svg)](https://github.com/Pranavdeshmukhhh/EdgeVision-Bench/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](https://www.python.org/)
-[![ONNX Runtime](https://img.shields.io/badge/ONNX_Runtime-Dynamic_Batch_INT8_QDQ-005CED.svg)](https://onnxruntime.ai/)
 
-EdgeVision-Bench evaluates CPU object detection trade-offs (`yolov8n`, 640x640) across **PyTorch FP32**, **ONNX Runtime FP32**, **ONNX Runtime Static INT8 (QDQ / QOperator)**, and **Intel OpenVINO FP32** using an identical OpenCV letterbox/NMS pipeline (`src/vision_core.py`) paired with a fail-closed FastAPI serving runtime (`src/app.py`).
+CPU object detection benchmark (`yolov8n`, `640x640`) comparing PyTorch FP32, ONNX Runtime FP32, ONNX Static Per-Channel INT8 (`QDQ` / `QOperator`), and OpenVINO FP32 over a shared OpenCV pipeline (`src/vision_core.py`) and fail-closed FastAPI runtime (`src/app.py`).
+
+## 15-Second TL;DR
+
+| Axis | Verified Result (`benchmarks/results.json`) |
+| :--- | :--- |
+| **ONNX Static INT8 vs PyTorch FP32** | **`2.07x` CPU speedup** (`28.46 ± 4.43 ms` / `35.13 FPS` vs `58.82 ± 10.47 ms` / `17.00 FPS`, `N=500` unseen COCO `val2017`, `4` threads) |
+| **Model Footprint** | **`3.48 MB` INT8** (`3.52x` smaller than `12.24 MB` ONNX FP32; isolated Peak RSS `364.54 MB`) |
+| **Accuracy & Paired Bootstrap** | **`ΔmAP@50:95 = -1.30 pp`** (`0.3890 -> 0.3760`, 95% Bootstrap Percentile CI `[-1.91, -0.72] pp`); `ΔmAP@50 = -1.31 pp` (`[-2.02, -0.63] pp`) |
+| **FastAPI Serving (`C=8`, Sync)** | **`54.62 RPS`**, `P50 132.47 ms / P95 162.38 ms`, `218.73 MB` Peak RSS, `0` HTTP errors (non-root Docker + ASGI upload guards) |
+| **Verification Gates** | **`74/74`** non-smoke `pytest` (`--cov-fail-under=85`), `ruff`, `mypy`, `bandit`, `pip-audit`, Docker live smoke |
 
 ![EdgeVision-Bench Speed vs Accuracy Trade-Off](benchmarks/pareto_chart.svg)
-*Speed vs. Accuracy trade-off across 3 shuffled passes on `500` stratified unseen COCO `val2017` images (`4,904` GT boxes, all `80` COCO classes, `4` CPU threads).*
+*Speed vs. Accuracy trade-off across 3 shuffled passes on `500` images in the stratified `val2017` subset (`4,904` GT boxes, all `80` COCO classes, `4` CPU threads).*
 
-![Single-Image FP32 vs Static INT8 Visual Check](benchmarks/visual_diff.png)
-*Independent qualitative single-image visual check (`000000000532.jpg`) rendered through `src.vision_core`; statistical latency, RSS, and COCO AP results below are measured over the `500`-image unseen `val2017` split.*
+## Why This Exists
 
----
+Naive INT8 post-training quantization on YOLOv8n quantizes `SiLU` activations and detection-head fusion nodes—mixing `[0, 640]` box coordinates with `[0, 1]` class probabilities—or leaks calibration samples into evaluation, corrupting both latency and mAP. On the serving side, naive FastAPI wrappers spool chunked uploads and decode decompression bombs before enforcing limits, while cross-request CPU microbatching thrashes L2/L3 cache bandwidth (`30.81 RPS` peak vs `54.62 RPS` sync `batch=1`). EdgeVision-Bench enforces `coco128[:64]` vs `val2017 (N=500)` split disjointness, per-channel QDQ with SQNR-backed head exclusions, and pre-body ASGI byte/dimension/admission guards.
 
-## Architecture & Dependency Separation
+## Architecture
 
 ```mermaid
 flowchart LR
-    subgraph Offline["Offline Export, SQNR & Ablation (requirements-bench.txt)"]
+    subgraph Offline["Offline Export, SQNR and Ablation (requirements-bench.txt)"]
         PT["YOLO Weights (.pt)"] --> EXP["src/export_onnx.py (Opset 17, Dynamic Batch)"]
-        EXP --> FP32["models/<stem>_fp32.onnx"]
+        EXP --> FP32["models/fp32.onnx"]
         FP32 --> QPP["quant_pre_process"]
         CAL["COCO128 [:64] Calib Images"] --> CDR["LetterboxCalibrationDataReader"]
         QPP --> QDQ["quantize_static (Per-Channel QDQ / QOperator)"]
         CDR --> QDQ
-        QDQ --> INT8["models/<stem>_int8_static.onnx + .manifest.json"]
+        QDQ --> INT8["models/int8_static.onnx + manifest.json"]
         INT8 --> SQNR["qdq_loss_debug Per-Layer SQNR (dB)"]
     end
 
     subgraph Core["Shared Vision Core (src/vision_core.py)"]
-        PRE["preprocess() / preprocess_batch() — SIMD blobFromImage Letterbox"]
-        NMS["postprocess_per_class_nms() — cv2.dnn.NMSBoxesBatched"]
+        PRE["preprocess() / preprocess_batch() SIMD blobFromImage Letterbox"]
+        NMS["postprocess_per_class_nms() via cv2.dnn.NMSBoxesBatched"]
     end
 
     subgraph Serving["Hardened FastAPI Runtime (requirements.txt)"]
-        REQ["HTTP Client"] --> CORR["Security Headers + X-Request-ID + Histogram/In-Flight Metrics"]
+        REQ["HTTP Client"] --> CORR["Security Headers + X-Request-ID + Metrics"]
         CORR --> GUARD["Pre-Body ASGI Guard: RateLimit (429) -> Auth (401/503) -> Byte Cap (413)"]
         GUARD --> ADM["Admission Semaphore + Pre-Decode Pixel Caps (16.8 MP / 33.6 MP)"]
         ADM --> MODE{"EDGEVISION_MICROBATCH=1?"}
-        MODE -- "0 (default)" --> SYNC["Sync /detect & /detect/batch"]
+        MODE -- "0 (default)" --> SYNC["Sync /detect and /detect/batch"]
         MODE -- "1" --> BATCH["DynamicBatcher (Queue=64, B<=8, 10 ms)"]
         SYNC --> PRE
         BATCH --> PRE
@@ -53,12 +60,15 @@ flowchart LR
 * **`requirements-dev.txt`:** Adds `pytest`, `pytest-cov`, `httpx`, `ruff`, `onnx`, `bandit`, `pip-audit`, and `mypy`.
 * **`requirements-bench.txt`:** Adds `ultralytics`, `torch`, `torchvision`, `pyyaml`, `openvino`, and `pycocotools` for offline ONNX export, SQNR sensitivity checks, official COCOeval scoring, and Intel OpenVINO comparison.
 
+![Single-Image FP32 vs Static INT8 Visual Check](benchmarks/visual_diff.png)
+*Qualitative single-image check (`000000000532.jpg`) rendered through `src.vision_core`; statistical latency, RSS, and COCO AP results below are measured over the `500`-image unseen `val2017` split.*
+
 ---
 
 ## Reproducible Multi-Backend Results (Unseen COCO `val2017`, `N=500`, 4 Threads)
 
 * **Hardware & Stack:** Windows 11 (`10.0.26300`), Intel Core Ultra 5 125H (`18` logical cores), Python `3.12.10`, PyTorch `2.15.0+cpu` (`torch.float32`, `num_threads=4`), ONNX Runtime `1.26.0` (`CPUExecutionProvider`, `intra_op=4`), OpenVINO `2026.5.0` (`native openvino.Core`, `CPU`, `[1, 3, 640, 640]`), `pycocotools 2.0.11`.
-* **Calibration vs. Evaluation Split:** Static INT8 calibration uses `64` sorted `coco128[:64]` images (`calib_method=minmax`, `calib_sha256` verified inside `models/yolov8n_int8_static.manifest.json`); evaluation uses **`500` stratified unseen `val2017` images** (`4,904` unique GT boxes spanning all `80` COCO classes) scored via official `pycocotools.COCOeval`.
+* **Calibration vs. Evaluation Split:** Static INT8 calibration uses `64` sorted `coco128[:64]` images (`calib_method=minmax`, `calib_sha256` verified inside `models/yolov8n_int8_static.manifest.json`); evaluation uses **`500` images from the stratified `val2017` subset** (`4,904` unique GT boxes spanning all `80` COCO classes) scored via official `pycocotools.COCOeval`.
 * **Process-Isolated Peak RSS & Parameter Footprint:** Each backend Peak RSS is measured in a fresh spawned single-backend process. PyTorch FP32 size reflects live FP32 parameter memory (`sum(p.numel() * p.element_size()) / 1024^2 = 12.02 MB`), listed alongside its FP16 disk checkpoint (`6.25 MB`).
 
 | Backend | Size (MB) | Isolated Peak RSS (MB) | Mean ± Std (ms) | Median (ms) | P95 (ms) | FPS | Speedup vs PT FP32 | mAP@50 | mAP@50:95 | Precision | Recall |
@@ -115,7 +125,7 @@ Synchronous `batch=1` serving (`54.62 RPS` at `C=8`, `218.73 MB` RSS) outperform
 
 ---
 
-## Quickstart & Commands
+## Quickstart & 1-Command Reproducibility
 
 ### Export, Calibrate & Serve Locally
 
@@ -127,7 +137,7 @@ pip install -r requirements-bench.txt
 # Export dynamic-batch FP32 ONNX + per-channel Static INT8 QDQ + .manifest.json
 python -m src.export_onnx --weights yolov8n.pt --calib-dir datasets/coco128/images/train2017 --num-calib 64 --per-channel --dynamic
 
-# Start hardened FastAPI server (fail-closed auth by default; interactive UI at http://127.0.0.1:8000/demo)
+# Start hardened FastAPI server (fail-closed auth by default; UI at http://127.0.0.1:8000/demo)
 export EDGEVISION_API_KEY="replace-with-strong-secret"   # or EDGEVISION_ALLOW_UNAUTHENTICATED=1 locally
 export EDGEVISION_MODEL_PATH="models/yolov8n_int8_static.onnx"
 uvicorn src.app:app --host 127.0.0.1 --port 8000
@@ -155,7 +165,7 @@ curl -X POST "http://127.0.0.1:8000/detect/batch" \
 
 ### Non-Root Docker Container
 
-`Dockerfile` runs as non-root `edgevision`, copies `/app/src` and sets `chmod -R a-w /app/src` (read-only), disables docs/demo by default (`EDGEVISION_DISABLE_DOCS=1`), and checks `/readyz`:
+`Dockerfile` runs as non-root `edgevision`, sets `/app/src` read-only (`chmod -R a-w /app/src`), disables docs/demo by default (`EDGEVISION_DISABLE_DOCS=1`), and checks `/readyz`:
 
 ```bash
 docker build -t edgevision-bench:latest .
@@ -180,9 +190,18 @@ pip-audit -r requirements-dev.txt
 pytest -k "not smoke" --cov=src --cov-report=term-missing --cov-fail-under=85
 ```
 
+Artifacts: [`benchmarks/results.md`](benchmarks/results.md) | [`benchmarks/results.json`](benchmarks/results.json) | [`ARCHITECTURE.md`](ARCHITECTURE.md) | [`AUDIT.md`](AUDIT.md)
+
 ---
 
-## Documentation & License
+## Engineering Trade-Offs & Known Limitations
 
-* [`ARCHITECTURE.md`](ARCHITECTURE.md) | [`AUDIT.md`](AUDIT.md) | [`benchmarks/results.md`](benchmarks/results.md) | [`benchmarks/results.json`](benchmarks/results.json) | [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
-* MIT License ([`LICENSE`](LICENSE)). Upstream Ultralytics and COCO terms are documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+* **x86 CPU-Only Quantization Scope:** Benchmarks evaluate ORT `CPUExecutionProvider` on hybrid Intel Core Ultra CPUs (`18` logical cores, `4` intra-op threads); `SiLU` activations run in FP32 between `QLinearConv` blocks, bounding single-stream wall-clock gains relative to GPU, NPU, or INT8-native MCU targets.
+* **PTQ Accuracy Delta Without QAT:** Calibration-only static INT8 quantization (`64` `coco128` images) incurs `-1.30 pp` on `mAP@50:95` (`-1.31 pp` on `mAP@50`) on the `500`-image `val2017` evaluation split; narrowing that gap requires quantization-aware training (QAT) or mixed-precision tuning.
+* **Per-Process Rate Limiter:** `InMemoryRateLimiter` tracks sliding windows per OS worker process; multi-worker deployments must terminate rate limits at a reverse proxy or shared Redis store.
+
+---
+
+## License
+
+MIT License ([`LICENSE`](LICENSE)). Upstream Ultralytics and COCO dataset terms are documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
