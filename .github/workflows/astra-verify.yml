@@ -23,8 +23,32 @@ jobs:
         run: python -m pytest -q --cov=per_class_sensitivity --cov-report=term-missing --cov-fail-under=85
       - if: hashFiles('per_class_sensitivity/analyzer.py') == ''
         run: python -m pytest -q --cov=src
-      - if: always() && hashFiles('web/package.json') != ''
-        working-directory: web
+      - name: Export the reference model pair for the browser
         run: |
-          npm install --no-audit --no-fund
-          sed 's/^/LOCK:/' package-lock.json
+          python -m pip install -q torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -q ultralytics
+          python -m src.export_onnx --num-calib 64 --per-channel --dynamic --quant-format qdq
+      - name: Record sample reliability and CPU traces
+        env:
+          EDGEVISION_ALLOW_UNAUTHENTICATED: '1'
+          EDGEVISION_RATE_LIMIT_REQUESTS: '90'
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          from fastapi.testclient import TestClient
+          from src.app import app
+          with TestClient(app) as client:
+              r = client.post('/api/v1/sensitivity/analyze',json=json.loads(Path('web/src/example.json').read_text()))
+              r.raise_for_status()
+              print('CALIBRATION',r.text)
+              for name in ['city','park']:
+                  data=Path(f'web/public/{name}.png').read_bytes()
+                  times=[]
+                  for i in range(32):
+                      res=client.post('/api/v1/infer/compare',files={'file': ('frame.png',data)})
+                      res.raise_for_status()
+                      times.append(res.json()['int8']['inference_ms'])
+                  print('TIMINGS',name,json.dumps(times))
+          PY
+        
