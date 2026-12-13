@@ -1,0 +1,36 @@
+name: Astra acceptance
+on:
+  push:
+    branches: [feat/astra-futuristic-suite]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: python -m pip install -r requirements-dev.txt
+      - run: ruff check .
+      - if: always() && hashFiles('per_class_sensitivity/analyzer.py') != ''
+        run: python -m pytest -q --cov=per_class_sensitivity --cov-report=term-missing --cov-fail-under=85
+      - if: hashFiles('per_class_sensitivity/analyzer.py') == ''
+        run: python -m pytest -q --cov=src
+      - if: always() && hashFiles('web/package.json') != ''
+        working-directory: web
+        run: |
+          npm install --no-audit --no-fund
+          npx tsc --noEmit
+          npm run build
+      - if: always() && hashFiles('web/verify.mjs') != ''
+        working-directory: web
+        run: |
+          npx playwright install chromium
+          node verify.mjs
