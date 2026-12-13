@@ -66,9 +66,17 @@ def test_compare_manifest_and_session_reuse(tmp_path, monkeypatch):
         def predict_bgr(self, frame, conf, iou):
             assert self.is_warmed and frame.shape == (32, 64, 3)
             assert conf == 0.4 and iou == 0.45
-            return dict(model=self.model_path.name, image_shape=[32, 64], count=0,
-                        detections=[], preprocess_ms=1, inference_ms=2, postprocess_ms=3,
-                        queue_wait_ms=0, total_ms=6)
+            return dict(
+                model=self.model_path.name,
+                image_shape=[32, 64],
+                count=0,
+                detections=[],
+                preprocess_ms=1,
+                inference_ms=2,
+                postprocess_ms=3,
+                queue_wait_ms=0,
+                total_ms=6,
+            )
 
     monkeypatch.setattr(serving, "ONNXVisionEngine", Engine)
     monkeypatch.delenv("EDGEVISION_FP32_MODEL_PATH", raising=False)
@@ -77,15 +85,24 @@ def test_compare_manifest_and_session_reuse(tmp_path, monkeypatch):
     quant.write_bytes(b"quant")
     fp.write_bytes(b"fp")
     manifest = quant.with_suffix(".manifest.json")
-    info = dict(model_sha256=sha256(b"quant").hexdigest(), fp32_sha256=sha256(b"fp").hexdigest(),
-                per_channel=True, quant_format="qdq")
+    info = dict(
+        model_sha256=sha256(b"quant").hexdigest(),
+        fp32_sha256=sha256(b"fp").hexdigest(),
+        per_channel=True,
+        quant_format="qdq",
+    )
     with TestClient(serving.create_app(quant), headers=AUTH) as client:
+
         def send():
             return client.post(COMPARE + "?conf_thres=0.4", files={"file": ("input.png", PNG)})
 
         assert send().status_code == 503
-        for bad in ({"quant_format": "qoperator"}, {"per_channel": False},
-                    {"model_sha256": ""}, {"fp32_sha256": ""}):
+        for bad in (
+            {"quant_format": "qoperator"},
+            {"per_channel": False},
+            {"model_sha256": ""},
+            {"fp32_sha256": ""},
+        ):
             manifest.write_text(json.dumps({**info, **bad}))
             assert send().status_code == 503
         manifest.write_text(json.dumps(info))

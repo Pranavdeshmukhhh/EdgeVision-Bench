@@ -76,8 +76,15 @@ def _calibration(matches: list[Match]) -> tuple[float | None, list[ReliabilityBi
             score = fmean(p.score for p, _, _ in bucket)
             accuracy = fmean(uid is not None for _, uid, _ in bucket)
             errors.append(abs(score - accuracy) * len(bucket))
-        bins.append(ReliabilityBin(low=i / 10, high=(i + 1) / 10, count=len(bucket),
-                                   confidence=score, accuracy=accuracy))
+        bins.append(
+            ReliabilityBin(
+                low=i / 10,
+                high=(i + 1) / 10,
+                count=len(bucket),
+                confidence=score,
+                accuracy=accuracy,
+            )
+        )
     return (fsum(errors) / len(matches) if matches else None), bins
 
 
@@ -89,8 +96,12 @@ class _Evaluation:
 
 
 def _evaluate(
-    images: list[int], truth: dict[Key, list[Annotation]], predictions: dict[Key, list[Prediction]],
-    category: int, support: int, confidence: float,
+    images: list[int],
+    truth: dict[Key, list[Annotation]],
+    predictions: dict[Key, list[Prediction]],
+    category: int,
+    support: int,
+    confidence: float,
 ) -> _Evaluation:
     ranked: list[list[Match]] = [[] for _ in _THRESHOLDS]
     for image in images:
@@ -103,11 +114,16 @@ def _evaluate(
     overlaps = [overlap for _, uid, overlap in active if uid is not None]
     errors = [p for p, uid, _ in active if uid is None]
     metrics = Metrics(
-        ap50=ap[0] if support else None, ap50_95=fmean(ap) if support else None,
+        ap50=ap[0] if support else None,
+        ap50_95=fmean(ap) if support else None,
         precision=len(hits) / len(active) if active else 0.0,
         recall=len(hits) / support if support else None,
-        mean_iou=fmean(overlaps) if overlaps else None, tp=len(hits), fp=len(errors),
-        fn=support - len(hits), ece=ece, reliability=bins,
+        mean_iou=fmean(overlaps) if overlaps else None,
+        tp=len(hits),
+        fp=len(errors),
+        fn=support - len(hits),
+        ece=ece,
+        reliability=bins,
     )
     return _Evaluation(metrics, hits, errors)
 
@@ -120,8 +136,10 @@ def _shared_fp(left: Sequence[Prediction], right: Sequence[Prediction]) -> int:
     count = 0
     for pred in left:
         candidates = remaining[pred.image_id]
-        best = max(((_iou(pred.bbox, item.bbox), i) for i, item in enumerate(candidates)),
-                   default=(0.0, -1))
+        best = max(
+            ((_iou(pred.bbox, item.bbox), i) for i, item in enumerate(candidates)),
+            default=(0.0, -1),
+        )
         if best[0] >= 0.5:
             candidates.pop(best[1])
             count += 1
@@ -157,27 +175,52 @@ def analyze(request: AnalysisRequest) -> Analysis:
         )
         shared = _shared_fp(first.errors, second.errors)
         a, b = first.metrics, second.metrics
-        classes.append(ClassResult(
-            category_id=cid, name=cat.name, support=support[cid], fp32=a, int8=b,
-            delta_map_pp=_delta(a.ap50_95, b.ap50_95, 100),
-            delta_ap50_pp=_delta(a.ap50, b.ap50, 100), delta_precision=b.precision - a.precision,
-            delta_recall=_delta(a.recall, b.recall), iou_shift=_delta(a.mean_iou, b.mean_iou),
-            ece_drift=_delta(a.ece, b.ece), fp_added=b.fp - shared, fp_removed=a.fp - shared,
-            fn_added=len(first.hits - second.hits), fn_removed=len(second.hits - first.hits),
-        ))
+        classes.append(
+            ClassResult(
+                category_id=cid,
+                name=cat.name,
+                support=support[cid],
+                fp32=a,
+                int8=b,
+                delta_map_pp=_delta(a.ap50_95, b.ap50_95, 100),
+                delta_ap50_pp=_delta(a.ap50, b.ap50, 100),
+                delta_precision=b.precision - a.precision,
+                delta_recall=_delta(a.recall, b.recall),
+                iou_shift=_delta(a.mean_iou, b.mean_iou),
+                ece_drift=_delta(a.ece, b.ece),
+                fp_added=b.fp - shared,
+                fp_removed=a.fp - shared,
+                fn_added=len(first.hits - second.hits),
+                fn_removed=len(second.hits - first.hits),
+            )
+        )
     left = [c.fp32.ap50_95 for c in classes if c.fp32.ap50_95 is not None]
     right = [c.int8.ap50_95 for c in classes if c.int8.ap50_95 is not None]
     fp32_map = fmean(left) if left else None
     int8_map = fmean(right) if right else None
-    return Analysis(confidence=request.confidence, classes=classes, fp32_map=fp32_map,
-                    int8_map=int8_map, delta_map_pp=_delta(fp32_map, int8_map, 100))
+    return Analysis(
+        confidence=request.confidence,
+        classes=classes,
+        fp32_map=fp32_map,
+        int8_map=int8_map,
+        delta_map_pp=_delta(fp32_map, int8_map, 100),
+    )
 
 
 def analyze_coco(
-    ground_truth: dict[str, Any], fp32: list[dict[str, Any]], int8: list[dict[str, Any]],
+    ground_truth: dict[str, Any],
+    fp32: list[dict[str, Any]],
+    int8: list[dict[str, Any]],
     confidence: float = 0.25,
 ) -> Analysis:
     """Entry point for decoded instances JSON and two COCO bbox result arrays."""
-    return analyze(AnalysisRequest.model_validate({
-        "ground_truth": ground_truth, "fp32": fp32, "int8": int8, "confidence": confidence,
-    }))
+    return analyze(
+        AnalysisRequest.model_validate(
+            {
+                "ground_truth": ground_truth,
+                "fp32": fp32,
+                "int8": int8,
+                "confidence": confidence,
+            }
+        )
+    )

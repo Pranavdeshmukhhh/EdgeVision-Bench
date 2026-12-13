@@ -86,8 +86,11 @@ class AnalysisRequest(Strict):
             counts[key] = counts.get(key, 0) + 1
             if counts[key] > 2000:
                 raise ValueError("too many annotations for one image and category")
-        for name, rows in (("annotations", self.ground_truth.annotations),
-                           ("fp32", self.fp32), ("int8", self.int8)):
+        for name, rows in (
+            ("annotations", self.ground_truth.annotations),
+            ("fp32", self.fp32),
+            ("int8", self.int8),
+        ):
             for i, row in enumerate(rows):
                 if row.image_id not in images:
                     raise ValueError(f"{name}[{i}]: unknown image_id {row.image_id}")

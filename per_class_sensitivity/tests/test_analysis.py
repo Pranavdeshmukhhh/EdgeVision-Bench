@@ -54,7 +54,10 @@ def test_constant_confidence_duplicate_and_endpoints(score, index):
 
 
 def test_migration_in_both_directions():
-    gt = {**GT, "annotations": [*GT["annotations"], {**GT["annotations"][0], "id": 1, "image_id": 9}]}
+    gt = {
+        **GT,
+        "annotations": [*GT["annotations"], {**GT["annotations"][0], "id": 1, "image_id": 9}],
+    }
     fp = {**PRED, "bbox": [70, 0, 10, 10]}
     row = analyze_coco(gt, [PRED, fp], [{**PRED, "image_id": 9}, {**fp, "image_id": 9}]).classes[0]
     assert row.fp_added == row.fp_removed == row.fn_added == row.fn_removed == 1
@@ -83,11 +86,21 @@ def test_max_detections_per_image():
     assert row.fp32.ap50 == 0
 
 
-@pytest.mark.parametrize("patch", [
-    {"category_id": 99}, {"image_id": 10}, {"score": 1.1}, {"score": float("nan")},
-    {"bbox": [0, 0, 0, 10]}, {"bbox": [0, 1, 2]}, {"category_id": True},
-    {"image_id": "3"}, {"other": True}, {"score": "0.7"},
-])
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"category_id": 99},
+        {"image_id": 10},
+        {"score": 1.1},
+        {"score": float("nan")},
+        {"bbox": [0, 0, 0, 10]},
+        {"bbox": [0, 1, 2]},
+        {"category_id": True},
+        {"image_id": "3"},
+        {"other": True},
+        {"score": "0.7"},
+    ],
+)
 def test_reject_invalid_detection(patch):
     with pytest.raises(ValidationError):
         analyze_coco(GT, [], [{**PRED, **patch}])

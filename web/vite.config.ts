@@ -5,4 +5,4 @@ import react from '@vitejs/plugin-react'
 // missing credentials, models or validation errors.
 const target = process.env.EDGEVISION_API || 'http://127.0.0.1:8000'
 const proxy = { '/api': target, '/livez': target }
-export default defineConfig({plugins:[react()],server:{proxy},preview:{proxy}})
+export default defineConfig({ plugins: [react()], server: { proxy }, preview: { proxy } })

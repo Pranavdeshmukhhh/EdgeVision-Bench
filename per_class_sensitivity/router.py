@@ -34,18 +34,30 @@ def benchmark_summary() -> Summary:
     for row in models["ONNX Static INT8"]["per_class_ap"]:
         category = row["coco_category_id"]
         left, right = base[category]["ap50_95"], row["ap50_95"]
-        classes.append(ClassAP(category_id=category, name=row["class_name"],
-                               support=row["gt_instances"], fp32_ap=left, int8_ap=right,
-                               delta_map_pp=round((right - left) * 100, 4)))
+        classes.append(
+            ClassAP(
+                category_id=category,
+                name=row["class_name"],
+                support=row["gt_instances"],
+                fp32_ap=left,
+                int8_ap=right,
+                delta_map_pp=round((right - left) * 100, 4),
+            )
+        )
     comparison = data["onnx_fp32_vs_int8"]
     ci = data["paired_bootstrap"]["map50_95"]
     return Summary(
-        dataset=data["dataset"]["short_label"], images=data["dataset"]["images_evaluated"],
-        openvino="2026.5", compression=comparison["compression_ratio"],
+        dataset=data["dataset"]["short_label"],
+        images=data["dataset"]["images_evaluated"],
+        openvino="2026.5",
+        compression=comparison["compression_ratio"],
         delta_map_pp=comparison["map50_95_diff_pp"],
         ci95_pp=[round(ci[key], 2) for key in ("ci95_low_pp", "ci95_high_pp")],
-        models=[Backend(name=name, **{k: model[k] for k in Backend.model_fields if k != "name"})
-                for name, model in models.items()], classes=classes,
+        models=[
+            Backend(name=name, **{k: model[k] for k in Backend.model_fields if k != "name"})
+            for name, model in models.items()
+        ],
+        classes=classes,
     )
 
 
@@ -57,14 +69,19 @@ def _digest(path: Path) -> str:
 def _verify(fp: Path, quant: Path) -> None:
     try:
         manifest = json.loads(quant.with_suffix(".manifest.json").read_text(encoding="utf-8"))
-        if (not isinstance(manifest, dict) or manifest.get("per_channel") is not True
-                or manifest.get("quant_format") != "qdq"
-                or manifest.get("fp32_sha256") != _digest(fp)
-                or manifest.get("model_sha256") != _digest(quant)
-                or fp.resolve() == quant.resolve()):
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("per_channel") is not True
+            or manifest.get("quant_format") != "qdq"
+            or manifest.get("fp32_sha256") != _digest(fp)
+            or manifest.get("model_sha256") != _digest(quant)
+            or fp.resolve() == quant.resolve()
+        ):
             raise ValueError("mismatched graph pair")
     except (OSError, ValueError) as exc:
-        raise HTTPException(503, "Export matching FP32 + per-channel INT8 QDQ models and manifest.") from exc
+        raise HTTPException(
+            503, "Export matching FP32 + per-channel INT8 QDQ models and manifest."
+        ) from exc
 
 
 def make_router(
@@ -82,8 +99,12 @@ def make_router(
         with lock:
             if pair is None:
                 quant = engine()
-                fp = Path(os.getenv("EDGEVISION_FP32_MODEL_PATH",
-                                    str(quant.model_path.with_name("yolov8n_fp32.onnx"))))
+                fp = Path(
+                    os.getenv(
+                        "EDGEVISION_FP32_MODEL_PATH",
+                        str(quant.model_path.with_name("yolov8n_fp32.onnx")),
+                    )
+                )
                 _verify(fp, quant.model_path)
                 base = factory(fp)
                 base.warmup()
