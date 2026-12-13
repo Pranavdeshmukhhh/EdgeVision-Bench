@@ -63,16 +63,6 @@ jobs:
           path: web/screenshots/
       - name: Model-backed smoke tests
         run: python -m pytest -q -k smoke
-      - name: Review captures
-        if: always()
-        working-directory: web
-        run: |
-          for f in screenshots/*.jpg; do
-            test -f "$f" || continue
-            echo "IMG-$f"
-            base64 -w 2000 "$f"
-            echo "ENDIMG"
-          done
       - name: Exercise replay
         run: |
           cd web
