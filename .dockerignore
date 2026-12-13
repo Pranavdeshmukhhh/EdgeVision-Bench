@@ -11,7 +11,9 @@ coverage.xml
 htmlcov
 datasets
 models
-benchmarks
+benchmarks/*
+!benchmarks/results.json
+web
 tests
 *.pt
 *.onnx

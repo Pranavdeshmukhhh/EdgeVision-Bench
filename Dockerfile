@@ -21,7 +21,9 @@ RUN groupadd --gid 10001 edgevision \
     && chown -R edgevision:edgevision /app
 
 COPY --chown=edgevision:edgevision src/ /app/src/
-RUN chmod -R a-w /app/src
+COPY per_class_sensitivity/ /app/per_class_sensitivity/
+COPY benchmarks/results.json /app/benchmarks/results.json
+RUN chmod -R a-w /app/src /app/per_class_sensitivity /app/benchmarks
 
 USER edgevision
 

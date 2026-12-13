@@ -39,6 +39,7 @@ from fastapi import (
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
+from per_class_sensitivity.router import ANALYZE, COMPARE, PROTECTED, make_router
 from src.vision_core import (
     postprocess_batch_per_class_nms,
     postprocess_per_class_nms,
@@ -91,6 +92,7 @@ RATE_LIMIT_REQUESTS_ENV_VAR: str = "EDGEVISION_RATE_LIMIT_REQUESTS"
 MICROBATCH_ENV_VAR: str = "EDGEVISION_MICROBATCH"
 
 ALLOWED_METRIC_PATHS: frozenset[str] = frozenset({
+    *PROTECTED,
     "/health",
     "/livez",
     "/readyz",
@@ -1103,14 +1105,18 @@ class _PreBodySecurityGuardMiddleware:
     """Enforce pre-body rate limit, auth, byte/part/timeout caps, and admission control."""
 
     _PATH_LIMITS: ClassVar[dict[str, int]] = {
+        COMPARE: MAX_SINGLE_CONTENT_LENGTH,
+        ANALYZE: 32 * 1024 * 1024,
         "/detect": MAX_SINGLE_CONTENT_LENGTH,
         "/detect/batch": MAX_BATCH_CONTENT_LENGTH,
     }
     _PATH_MAX_PARTS: ClassVar[dict[str, int]] = {
+        COMPARE: 1,
+        ANALYZE: 0,
         "/detect": 1,
         "/detect/batch": MAX_BATCH_SIZE,
     }
-    _PROTECTED_PATHS: ClassVar[frozenset[str]] = frozenset({"/detect", "/detect/batch", "/metrics"})
+    _PROTECTED_PATHS: ClassVar[frozenset[str]] = frozenset({*PROTECTED, "/detect", "/detect/batch", "/metrics"})
 
     def __init__(
         self,
@@ -1952,6 +1958,10 @@ def create_app(
             postprocess_ms=batch_pred["postprocess_ms"],
             total_ms=total_ms,
         )
+
+    application.include_router(
+        make_router(_get_engine, ONNXVisionEngine, _decode_single_upload, metrics)
+    )
 
     # Stack middleware: SecurityAndCorrelation is outermost so even 401/413/429/500/503 carry headers + X-Request-ID.
     application.add_middleware(
