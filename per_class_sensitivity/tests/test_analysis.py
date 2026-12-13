@@ -21,7 +21,7 @@ def test_shift_ap_and_calibration():
     shifted = {**PRED, "bbox": [2, 0, 10, 10], "score": 0.6}
     report = analyze_coco(GT, [PRED], [shifted])
     row = report.classes[0]
-    assert GT == copy
+    assert copy == GT
     assert row.fp32.ap50_95 == row.int8.ap50 == 1
     assert row.int8.ap50_95 == pytest.approx(0.4)
     assert row.delta_map_pp == report.delta_map_pp == pytest.approx(-60)
@@ -100,3 +100,9 @@ def test_missing_category_and_duplicates():
         analyze_coco({**GT, "images": [{"id": 3}] * 2}, [], [])
     with pytest.raises(ValidationError, match="unknown category_id"):
         analyze_coco({**GT, "categories": [GT["categories"][1]]}, [], [])
+
+
+def test_pathological_annotation_group_is_rejected():
+    many = [{**GT["annotations"][0], "id": i} for i in range(2001)]
+    with pytest.raises(ValidationError, match="too many annotations"):
+        analyze_coco({**GT, "annotations": many}, [], [])
