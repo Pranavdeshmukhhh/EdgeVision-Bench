@@ -18,8 +18,8 @@ function Dial({fps}:{fps:number}){
     <svg viewBox="0 0 290 159" aria-hidden="true">
       <defs><linearGradient id="arc"><stop stopColor="#2aa4ff"/><stop offset=".5" stopColor="#24e4fc"/><stop offset="1" stopColor="#30f7ae"/></linearGradient></defs>
       <path d="M23 140 A122 122 0 0 1 267 140" fill="none" stroke="#202d3d" strokeWidth="12"/>
-      <motion.path d="M23 140 A122 122 0 0 1 267 140" fill="none" stroke="url(#arc)" strokeWidth="12"
-        initial={{pathLength:0}} animate={{pathLength:Math.min(1,fps/50)}} transition={{duration:.8}}/>
+      <path className="arc" pathLength="100" d="M23 140 A122 122 0 0 1 267 140" fill="none" stroke="url(#arc)" strokeWidth="12"
+        strokeDasharray="100" strokeDashoffset={100-Math.min(100,fps*2)}/>
       {Array.from({length:81},(_,i)=><g key={i} transform={'rotate('+(i*2.25-90)+' 145 140)'}>
         <path d="M145 10 V26" stroke="#0a101b" strokeWidth="1.7"/>
         {i%4===0&&<path d={'M145 31 V'+(i%16===0?'41':'36')} stroke="#6a829a"/>}

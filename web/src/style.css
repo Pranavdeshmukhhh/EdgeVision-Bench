@@ -100,6 +100,8 @@ b,strong,.dial,small,.meta{font-family:var(--mono);font-variant-numeric:tabular-
 .teleLabel{text-align:center;font-size:.805rem;color:var(--muted)}
 .dial{position:relative;width:69%;max-width:268px;margin:0 auto;text-align:center}
 .dial svg{width:100%;overflow:visible;filter:drop-shadow(0 -2px 10px #18cdec23)}
+.arc{animation:sweep .9s ease-out}
+@keyframes sweep{from{stroke-dashoffset:100}}
 .dial text{font:500 14px var(--mono);fill:#9aa9bd}
 .dial div{position:absolute;inset:37% 0 0;display:flex;align-items:center;justify-content:center;flex-direction:column}
 .dial b{font-size:clamp(2rem,3vw,2.8rem);letter-spacing:-.055em}

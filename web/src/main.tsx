@@ -23,7 +23,7 @@ const wait=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms))
 function Log({pair,matches,demo}:{pair:Pair|null;matches:Match[];demo:boolean}){
   return <section className="panel log">
     <div className="panelHead"><h2><ListFilter/>Detection log <small>{matches.length}</small></h2>
-      {pair&&<span className="meta">{demo?'Replay · ':''}{pair.image_shape[1]} × {pair.image_shape[0]}</span>}</div>
+      {pair&&<span className="meta">{demo?'Replay · ':''}{pair.fp32.image_shape[1]} × {pair.fp32.image_shape[0]}</span>}</div>
     <div className="table">
       <div className="tr head"><span>Object</span><span>FP32</span><span>INT8</span><span>Δ conf</span><span>IoU</span><span>Status</span></div>
       {matches.map(({left,right,status,iou},i)=><div className="tr" key={i}>
