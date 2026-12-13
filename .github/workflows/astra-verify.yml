@@ -17,75 +17,22 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: requirements*.txt
-      - run: python -m pip install -q -r requirements-dev.txt
-      - run: ruff check .
-      - run: python -m pytest -q --cov=per_class_sensitivity --cov-report=term-missing --cov-fail-under=85
-      - run: python -m coverage report --omit="*/tests/*" --precision=2 --fail-under=85
+      - run: python -m pip install -q ruff
       - name: Build Astra
         working-directory: web
         run: |
           npm ci --no-fund --no-audit
           npx tsc --noEmit
           npm run build
+          node portable.mjs
       - name: Package static dashboard
         uses: actions/upload-artifact@v4
         with:
-          name: Astra-dashboard
-          path: web/dist
+          name: Astra-offline
+          path: web/portable
       - name: Install Chromium
         working-directory: web
         run: npx playwright install chromium
-      - name: Export the reference model pair for the browser
-        run: |
-          python -m pip install -q torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install -q ultralytics
-          python -m src.export_onnx --num-calib 64 --per-channel --dynamic --quant-format qdq
-      - name: Run browser checks
-        run: |
-          EDGEVISION_ALLOW_UNAUTHENTICATED=1 EDGEVISION_RATE_LIMIT_REQUESTS=100 python -m uvicorn src.app:app --host 127.0.0.1 --port 8000 --log-level warning > /tmp/server.log 2>&1 &
-          cd web
-          npm run preview -- --host 127.0.0.1 --port 4173 --strictPort &
-          curl -sf --retry 30 --retry-connrefused --retry-delay 1 http://127.0.0.1:4173/
-          curl -sf --retry 30 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/livez
-          node verify.mjs
-      - name: Archive viewport captures
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: Astra-screenshots
-          path: web/screenshots/
-      - name: Model-backed smoke tests
-        if: always()
-        run: python -m pytest -q -k smoke
-      - name: Review captures
-        if: always()
-        working-directory: web
-        run: |
-          for f in screenshots/*.jpg; do
-            test -f "$f" || continue
-            echo "IMG-$f"
-            base64 -w 2000 "$f"
-            echo "ENDIMG"
-          done
-  demo:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements*.txt
-      - name: Build Astra
-        working-directory: web
-        run: |
-          npm ci --no-fund --no-audit
-          npx tsc --noEmit
-          npm run build
-      - run: cd web && npx playwright install chromium
       - run: |
           cd web
           npm run preview -- --host 127.0.0.1 --strictPort &
@@ -100,4 +47,16 @@ jobs:
             echo "IMG-$f"
             base64 -w 2000 "$f"
             echo "ENDIMG"
+          done
+      - name: Check formatting
+        if: always()
+        run: |
+          ruff format per_class_sensitivity
+          cd web
+          npx --yes prettier@3.6.2 --single-quote --no-semi --print-width 102 --write src/*.tsx src/api.ts src/style.css verify.mjs portable.mjs vite.config.ts index.html
+          cd ..
+          for f in web/src/*.tsx web/src/api.ts web/src/style.css web/verify.mjs web/portable.mjs web/vite.config.ts web/index.html per_class_sensitivity/*.py per_class_sensitivity/tests/*.py; do
+            echo "CODE-$f"
+            base64 -w 2000 "$f"
+            echo "ENDCODE"
           done

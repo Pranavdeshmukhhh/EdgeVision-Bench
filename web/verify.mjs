@@ -2,7 +2,8 @@
 import { chromium } from 'playwright'
 import assert from 'node:assert/strict'
 import { mkdir } from 'node:fs/promises'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 
 await mkdir('screenshots',{recursive:true})
@@ -11,6 +12,15 @@ const demo=process.env.OFFLINE==='1'
 const base='http://127.0.0.1:4173'
 const errors=[]
 try {
+  if(existsSync('portable/Astra.html')){
+    const portable=await browser.newPage()
+    portable.on('pageerror',e=>errors.push(e.message))
+    await portable.goto(pathToFileURL('portable/Astra.html').href)
+    await portable.getByText('Demo Mode',{exact:true}).waitFor({timeout:8000})
+    await portable.locator('.tr:not(.head)').first().waitFor()
+    assert.equal(await portable.locator('.left img').evaluate(img=>img.naturalWidth),1774)
+    await portable.close()
+  }
   for (const [width,height] of [[1440,900],[390,844]]) {
     const page=await browser.newPage({viewport:{width,height},reducedMotion:width===390?'reduce':'no-preference'})
     page.on('pageerror',e=>errors.push(e.message))

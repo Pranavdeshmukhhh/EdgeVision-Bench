@@ -32,13 +32,19 @@ function Layer({source,matches,side,split}:{source:Source;matches:Match[];side:S
         ctx.fillStyle=ink+'0e';ctx.fillRect(x,y,width,height)
         ctx.strokeRect(x,y,width,height)
         const label=box.class_name+' '+box.confidence.toFixed(2)
-        let len=Math.ceil(ctx.measureText(label).width)+10
+        const len=Math.ceil(ctx.measureText(label).width)+10
         const min=split===null||left?1:w*split/100+3
         const max=split===null||!left?w-1:w*split/100-3
         if(max-min<len || x>max || x+width<min || Math.min(max,x+width)-Math.max(min,x)<4)continue
-        const tx=Math.max(min,Math.min(max-len,x))
+        let tx=Math.max(min,Math.min(max-len,x))
         const lh=font+7
-        const ty=[y-lh, y+1, y-2*lh, y+height, y+height-lh].find(v=>v>=1&&v+lh<h&&
+        // Keep adjacent labels above the objects when horizontal space permits.
+        for (const a of labels) {
+          const shifted=a.x-len-3
+          if(Math.abs(a.y-y+lh)<lh+1 && tx<a.x && tx+len>=a.x &&
+             shifted>=min && shifted+len>x+2)tx=shifted
+        }
+        const ty=[y-lh, y+height, y-2*lh-4, y+1, y+height-lh].find(v=>v>=1&&v+lh<h&&
           !labels.some(a=>a.x<tx+len+1&&a.x+a.len+1>tx&&Math.abs(v-a.y)<lh+1))
         if(ty===undefined)continue
         labels.push({x:tx,y:ty,len})

@@ -48,6 +48,7 @@ function App(){
   const demo=status==='Demo Mode'
   const matches=useMemo(()=>associate(pair,cutoff),[pair,cutoff])
   const locked=busy||running||status==='Connecting'
+  useEffect(()=>{window.scrollTo(0,0)},[tab])
   useEffect(()=>()=>{if(source.file)URL.revokeObjectURL(source.url)},[source])
 
   async function infer(s:Source,offline:boolean){

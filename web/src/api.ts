@@ -25,6 +25,7 @@ export const signed = (v:number|null,d=2) => v===null ? '—' : (v>0?'+':'') + f
 export const pct = (v:number) => (100*v).toFixed(1)+'%'
 
 export async function online({url}:Connection){
+  if(!url && location.protocol==='file:')return false
   try {
     const res=await fetch(url+'/livez',{signal:AbortSignal.timeout(5000),cache:'no-store'})
     if (res.status===502 || res.status===504 || (res.status===500 && !res.headers.has('x-request-id'))) return false

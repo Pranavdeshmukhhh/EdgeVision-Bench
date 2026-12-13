@@ -1,4 +1,5 @@
 node_modules/
 dist/
+portable/
 screenshots/
 .env*.local
