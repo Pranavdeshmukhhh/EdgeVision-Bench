@@ -34,3 +34,19 @@ jobs:
         run: |
           npx playwright install chromium
           node verify.mjs
+      - name: Export the reference model pair for the browser
+        run: |
+          python -m pip install -q torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -q ultralytics
+          python -m src.export_onnx --num-calib 64 --per-channel --dynamic --quant-format qdq
+      - name: Record real sample detections
+        run: |
+          python - <<'PY'
+          import cv2, json
+          from src.app import ONNXVisionEngine
+          for name in ['city', 'park']:
+              img = cv2.imread(f'web/public/{name}.png')
+              for label in ['fp32', 'int8_static']:
+                  engine = ONNXVisionEngine(f'models/yolov8n_{label}.onnx')
+                  print('REPLAY', name, label, json.dumps(engine.predict_bgr(img, conf_thres=0.25)))
+          PY
